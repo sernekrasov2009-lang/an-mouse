@@ -47,7 +47,7 @@
 
 ## Установка
 
-Готовый подписанный APK лежит в репозитории и вложен в релиз:
+Готовый подписанный APK лежит в репозитории и вложен в [релиз v1.0.0](https://github.com/sernekrasov2009-lang/an-mouse/releases/tag/v1.0.0):
 
 - [`apk/an-mouse-1.0.0.apk`](apk/an-mouse-1.0.0.apk) — 23 165 732 байт
 - SHA-256: `34af9013fa7899aa7292577dff84959ee65d70cb00fcf87c8f1e2f558fe90c11`
