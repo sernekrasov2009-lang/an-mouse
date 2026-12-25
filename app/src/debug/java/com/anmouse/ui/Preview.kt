@@ -23,7 +23,10 @@ fun SettingsSetupPreview() {
                 initialized = true,
                 bluetoothEnabled = true,
                 registered = true,
-                connectionState = android.bluetooth.BluetoothHidDevice.STATE_DISCONNECTED
+                connectionState = android.bluetooth.BluetoothHidDevice.STATE_DISCONNECTED,
+                transport = HidController.TRANSPORT_AUTO,
+                activeTransport = HidController.TRANSPORT_CLASSIC,
+                diagnostics = SAMPLE_DIAGNOSTICS
             ),
             hasPermissions = true,
             permissionDenied = false,
@@ -44,6 +47,7 @@ fun SettingsSetupPreview() {
             onConnect = {},
             onDisconnect = {},
             onRetryHid = {},
+            onTransportChange = {},
             onStart = {}
         )
     }
@@ -74,7 +78,10 @@ fun SettingsConnectedPreview() {
                 registered = true,
                 connectionState = android.bluetooth.BluetoothHidDevice.STATE_CONNECTED,
                 deviceName = "DESKTOP-4F2K9A",
-                deviceAddress = "00:1A:7D:DA:71:13"
+                deviceAddress = "00:1A:7D:DA:71:13",
+                transport = HidController.TRANSPORT_AUTO,
+                activeTransport = HidController.TRANSPORT_CLASSIC,
+                diagnostics = SAMPLE_DIAGNOSTICS
             ),
             hasPermissions = true,
             permissionDenied = false,
@@ -90,6 +97,140 @@ fun SettingsConnectedPreview() {
             onConnect = {},
             onDisconnect = {},
             onRetryHid = {},
+            onTransportChange = {},
+            onStart = {}
+        )
+    }
+}
+
+@Preview(
+    name = "BLE fallback",
+    showBackground = true,
+    widthDp = 412,
+    heightDp = 1180,
+    backgroundColor = 0xFF070A0E
+)
+@Composable
+fun SettingsBleFallbackPreview() {
+    AnMouseTheme {
+        SettingsScreen(
+            settings = MouseSettings(),
+            onSettingsChange = {},
+            hidState = HidController.State(
+                initialized = true,
+                bluetoothEnabled = true,
+                registered = true,
+                connectionState = android.bluetooth.BluetoothHidDevice.STATE_DISCONNECTED,
+                transport = HidController.TRANSPORT_AUTO,
+                activeTransport = HidController.TRANSPORT_BLE,
+                waitingForHost = true,
+                notice = "Классический HID недоступен на этом телефоне — включён BLE HID.",
+                diagnostics = SAMPLE_BLE_DIAGNOSTICS
+            ),
+            hasPermissions = true,
+            permissionDenied = false,
+            bondedDevices = emptyList(),
+            discoveredDevices = emptyList(),
+            isDiscovering = false,
+            scanMessage = null,
+            onRequestPermissions = {},
+            onOpenAppSettings = {},
+            onEnableBluetooth = {},
+            onToggleScan = {},
+            onMakeDiscoverable = {},
+            onConnect = {},
+            onDisconnect = {},
+            onRetryHid = {},
+            onTransportChange = {},
+            onStart = {},
+            initiallyShowDiagnostics = true
+        )
+    }
+}
+
+@Preview(
+    name = "BLE error",
+    showBackground = true,
+    widthDp = 412,
+    heightDp = 1000,
+    backgroundColor = 0xFF070A0E
+)
+@Composable
+fun SettingsBleErrorPreview() {
+    AnMouseTheme {
+        SettingsScreen(
+            settings = MouseSettings(),
+            onSettingsChange = {},
+            hidState = HidController.State(
+                initialized = true,
+                bluetoothEnabled = true,
+                registered = false,
+                connectionState = android.bluetooth.BluetoothHidDevice.STATE_DISCONNECTED,
+                transport = HidController.TRANSPORT_BLE,
+                activeTransport = HidController.TRANSPORT_BLE,
+                error = "Не удалось включить BLE HID-режим: телефон не поддерживает BLE-рекламу",
+                diagnostics = SAMPLE_BLE_DIAGNOSTICS
+            ),
+            hasPermissions = true,
+            permissionDenied = false,
+            bondedDevices = emptyList(),
+            discoveredDevices = emptyList(),
+            isDiscovering = false,
+            scanMessage = null,
+            onRequestPermissions = {},
+            onOpenAppSettings = {},
+            onEnableBluetooth = {},
+            onToggleScan = {},
+            onMakeDiscoverable = {},
+            onConnect = {},
+            onDisconnect = {},
+            onRetryHid = {},
+            onTransportChange = {},
+            onStart = {},
+            initiallyShowDiagnostics = true
+        )
+    }
+}
+
+@Preview(
+    name = "BLE connected",
+    showBackground = true,
+    widthDp = 412,
+    heightDp = 915,
+    backgroundColor = 0xFF070A0E
+)
+@Composable
+fun SettingsBleConnectedPreview() {
+    AnMouseTheme {
+        SettingsScreen(
+            settings = MouseSettings(),
+            onSettingsChange = {},
+            hidState = HidController.State(
+                initialized = true,
+                bluetoothEnabled = true,
+                registered = true,
+                connectionState = android.bluetooth.BluetoothHidDevice.STATE_CONNECTED,
+                deviceName = "DESKTOP-4F2K9A",
+                deviceAddress = "00:1A:7D:DA:71:13",
+                transport = HidController.TRANSPORT_BLE,
+                activeTransport = HidController.TRANSPORT_BLE,
+                diagnostics = SAMPLE_BLE_DIAGNOSTICS
+            ),
+            hasPermissions = true,
+            permissionDenied = false,
+            bondedDevices = emptyList(),
+            discoveredDevices = emptyList(),
+            isDiscovering = false,
+            scanMessage = null,
+            onRequestPermissions = {},
+            onOpenAppSettings = {},
+            onEnableBluetooth = {},
+            onToggleScan = {},
+            onMakeDiscoverable = {},
+            onConnect = {},
+            onDisconnect = {},
+            onRetryHid = {},
+            onTransportChange = {},
             onStart = {}
         )
     }
@@ -99,7 +240,7 @@ fun SettingsConnectedPreview() {
     name = "Full",
     showBackground = true,
     widthDp = 412,
-    heightDp = 2100,
+    heightDp = 2250,
     backgroundColor = 0xFF070A0E
 )
 @Composable
@@ -125,7 +266,10 @@ fun SettingsFullPreview() {
                 registered = true,
                 connectionState = android.bluetooth.BluetoothHidDevice.STATE_CONNECTED,
                 deviceName = "DESKTOP-4F2K9A",
-                deviceAddress = "00:1A:7D:DA:71:13"
+                deviceAddress = "00:1A:7D:DA:71:13",
+                transport = HidController.TRANSPORT_AUTO,
+                activeTransport = HidController.TRANSPORT_CLASSIC,
+                diagnostics = SAMPLE_DIAGNOSTICS
             ),
             hasPermissions = true,
             permissionDenied = false,
@@ -141,7 +285,33 @@ fun SettingsFullPreview() {
             onConnect = {},
             onDisconnect = {},
             onRetryHid = {},
+            onTransportChange = {},
             onStart = {}
         )
     }
 }
+
+private const val SAMPLE_DIAGNOSTICS =
+    "mode: auto (active: classic)\n" +
+        "phone: Xiaomi rain, Android 13 (SDK 33)\n" +
+        "— classic —\n" +
+        "classic: attempt 1/4 (mouse/3btn)\n" +
+        "classic: registerApp=true (mouse/3btn), waiting for callback\n" +
+        "classic: registered (mouse/3btn)\n" +
+        "classic: connected to 71:13"
+
+private const val SAMPLE_BLE_DIAGNOSTICS =
+    "mode: auto (active: ble)\n" +
+        "phone: samsung SM-A266B, Android 16 (SDK 36)\n" +
+        "— classic —\n" +
+        "classic: attempt 1/4 (mouse/3btn)\n" +
+        "classic: registerApp=false (mouse/3btn)\n" +
+        "classic: attempt 4/4 (generic/3btn)\n" +
+        "classic: failed — Не удалось включить режим HID-мыши на этом телефоне\n" +
+        "— ble —\n" +
+        "ble: opening GATT server\n" +
+        "ble: adapter renamed=true\n" +
+        "ble: addService hid=true info=true\n" +
+        "ble: HID service added\n" +
+        "ble: startAdvertising requested=true\n" +
+        "ble: advertising started"

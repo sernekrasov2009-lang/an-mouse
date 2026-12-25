@@ -55,6 +55,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -109,7 +110,9 @@ fun SettingsScreen(
     onConnect: (DeviceItem) -> Unit,
     onDisconnect: () -> Unit,
     onRetryHid: () -> Unit,
-    onStart: () -> Unit
+    onTransportChange: (Int) -> Unit,
+    onStart: () -> Unit,
+    initiallyShowDiagnostics: Boolean = false
 ) {
     var showCustomColorDialog by remember { mutableStateOf(false) }
 
@@ -156,7 +159,9 @@ fun SettingsScreen(
                         onMakeDiscoverable = onMakeDiscoverable,
                         onConnect = onConnect,
                         onDisconnect = onDisconnect,
-                        onRetryHid = onRetryHid
+                        onRetryHid = onRetryHid,
+                        onTransportChange = onTransportChange,
+                        initiallyShowDiagnostics = initiallyShowDiagnostics
                     )
                 }
 
@@ -271,7 +276,7 @@ private fun Header() {
                 .padding(horizontal = 10.dp, vertical = 5.dp)
         ) {
             Text(
-                text = "v1.0",
+                text = "v1.1",
                 color = AnColors.TextMuted,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
@@ -341,6 +346,7 @@ private fun ConnectionCard(
     discoveredDevices: List<DeviceItem>,
     isDiscovering: Boolean,
     scanMessage: String?,
+    initiallyShowDiagnostics: Boolean,
     onRequestPermissions: () -> Unit,
     onOpenAppSettings: () -> Unit,
     onEnableBluetooth: () -> Unit,
@@ -348,12 +354,16 @@ private fun ConnectionCard(
     onMakeDiscoverable: () -> Unit,
     onConnect: (DeviceItem) -> Unit,
     onDisconnect: () -> Unit,
-    onRetryHid: () -> Unit
+    onRetryHid: () -> Unit,
+    onTransportChange: (Int) -> Unit
 ) {
     val connected = state.isConnected
     val connecting = state.connectionState == android.bluetooth.BluetoothHidDevice.STATE_CONNECTING
     val disconnecting = state.connectionState == android.bluetooth.BluetoothHidDevice.STATE_DISCONNECTING
     val busy = connecting || disconnecting || state.pendingName != null
+    val isBle = state.isBle
+    val waiting = isBle && state.waitingForHost
+    var showDiagnostics by remember { mutableStateOf(initiallyShowDiagnostics) }
 
     val statusColor = when {
         !state.bluetoothAvailable -> AnColors.Danger
@@ -361,7 +371,7 @@ private fun ConnectionCard(
         !state.bluetoothEnabled -> AnColors.Warning
         connected -> AnColors.Connected
         state.error != null -> AnColors.Danger
-        busy -> AnColors.Accent
+        busy || waiting -> AnColors.Accent
         else -> AnColors.Blue
     }
 
@@ -370,29 +380,43 @@ private fun ConnectionCard(
         !hasPermissions -> "Нужен доступ к Bluetooth"
         !state.bluetoothEnabled -> "Bluetooth выключен"
         connected -> state.deviceName ?: "Компьютер"
-        state.error != null && !state.registered && !busy -> "HID-режим недоступен"
+        state.error != null && !state.registered && !busy -> if (isBle) "BLE HID-режим недоступен" else "HID-режим недоступен"
         disconnecting -> "Отключение…"
         state.pendingName != null || connecting -> "Подключение…"
+        waiting -> "Ожидание подключения ПК…"
         state.registered -> "Компьютер не выбран"
-        else -> "Подготовка HID-режима…"
+        else -> if (isBle) "Подготовка BLE HID-режима…" else "Подготовка HID-режима…"
     }
 
     val subtitle = when {
-        !state.bluetoothAvailable -> "На этом телефоне нет классического Bluetooth"
-        !hasPermissions -> "Разрешите доступ, чтобы находить ПК и работать как HID-мышь"
+        !state.bluetoothAvailable -> "На этом телефоне нет Bluetooth"
+        !hasPermissions -> if (isBle) {
+            "Разрешите доступ, чтобы телефон работал как BLE HID-мышь"
+        } else {
+            "Разрешите доступ, чтобы находить ПК и работать как HID-мышь"
+        }
         !state.bluetoothEnabled -> "Включите Bluetooth, чтобы продолжить"
-        connected -> "Телефон виден ПК как HID-мышь · можно запускать"
+        connected -> if (isBle) {
+            "ПК подключён к телефону по BLE · можно запускать"
+        } else {
+            "Телефон виден ПК как HID-мышь · можно запускать"
+        }
         disconnecting -> "Отключаем телефон от компьютера…"
-        state.error != null && !state.registered && !busy -> "Телефон не смог зарегистрироваться как HID-устройство"
+        state.error != null && !state.registered && !busy -> if (isBle) {
+            "Не удалось запустить BLE HID на этом телефоне"
+        } else {
+            "Телефон не смог зарегистрироваться как HID-устройство"
+        }
         state.pendingName != null && (connecting || state.registered) -> "Подтвердите сопряжение на телефоне и ПК, если появится запрос"
         busy -> "Подтвердите сопряжение на телефоне и ПК, если появится запрос"
+        waiting -> "Телефон виден как «an mouse». На ПК: Bluetooth → Добавить устройство → an mouse"
         state.registered -> "Выберите компьютер ниже или найдите новый"
-        else -> "Регистрируем телефон в системе как HID-устройство…"
+        else -> if (isBle) "Запускаем BLE-рекламу и GATT-сервер…" else "Регистрируем телефон в системе как HID-устройство…"
     }
 
     PanelCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            StatusDot(color = statusColor, pulsing = busy)
+            StatusDot(color = statusColor, pulsing = busy || waiting)
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -421,13 +445,25 @@ private fun ConnectionCard(
             }
             if (connected) {
                 Spacer(Modifier.width(8.dp))
-                ConnectedBadge()
+                ConnectedBadge(isBle)
             }
         }
 
         if (!state.bluetoothAvailable) return@PanelCard
 
         Spacer(Modifier.height(16.dp))
+
+        TransportSelector(
+            selected = state.transport,
+            enabled = !connected && !busy,
+            onSelect = onTransportChange
+        )
+        if (state.notice != null) {
+            Spacer(Modifier.height(10.dp))
+            NoticeBanner(state.notice)
+        }
+
+        Spacer(Modifier.height(14.dp))
 
         when {
             !hasPermissions -> {
@@ -493,12 +529,15 @@ private fun ConnectionCard(
                 if (state.error != null) {
                     ErrorBanner(
                         message = state.error,
-                        showRetry = !state.registered,
+                        showRetry = !state.registered && !busy,
                         onRetry = onRetryHid
                     )
                     Spacer(Modifier.height(12.dp))
                 }
 
+                if (isBle) {
+                    BleInstructions()
+                } else {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -599,8 +638,15 @@ private fun ConnectionCard(
                         lineHeight = 17.sp
                     )
                 }
+                }
             }
         }
+
+        DiagnosticsBlock(
+            diagnostics = state.diagnostics,
+            expanded = showDiagnostics,
+            onToggle = { showDiagnostics = !showDiagnostics }
+        )
     }
 }
 
@@ -636,7 +682,7 @@ private fun StatusDot(color: Color, pulsing: Boolean) {
 }
 
 @Composable
-private fun ConnectedBadge() {
+private fun ConnectedBadge(isBle: Boolean) {
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(50))
@@ -653,11 +699,172 @@ private fun ConnectedBadge() {
         )
         Spacer(Modifier.width(5.dp))
         Text(
-            text = "HID",
+            text = if (isBle) "BLE" else "HID",
             color = AnColors.Connected,
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 0.8.sp
+        )
+    }
+}
+
+@Composable
+private fun TransportSelector(
+    selected: Int,
+    enabled: Boolean,
+    onSelect: (Int) -> Unit
+) {
+    val options = listOf(
+        HidController.TRANSPORT_AUTO to "Авто",
+        HidController.TRANSPORT_CLASSIC to "Классика",
+        HidController.TRANSPORT_BLE to "BLE"
+    )
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = "РЕЖИМ ПОДКЛЮЧЕНИЯ",
+            color = AnColors.TextMuted,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 1.2.sp
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            options.forEach { (mode, label) ->
+                val isSelected = mode == selected
+                val shape = RoundedCornerShape(12.dp)
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(38.dp)
+                        .alpha(if (enabled) 1f else 0.55f)
+                        .clip(shape)
+                        .background(if (isSelected) AnColors.Accent else AnColors.SurfaceRaised)
+                        .border(1.dp, if (isSelected) AnColors.Accent else AnColors.BorderSoft, shape)
+                        .clickable(enabled = enabled) { onSelect(mode) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        color = if (isSelected) AnColors.OnAccent else AnColors.TextSecondary,
+                        fontSize = 12.5.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = when (selected) {
+                HidController.TRANSPORT_CLASSIC ->
+                    "Классический Bluetooth HID: ПК видит телефон как обычную мышь."
+                HidController.TRANSPORT_BLE ->
+                    "BLE HID (HOGP): ПК подключается к телефону как к BLE-устройству."
+                else ->
+                    "Авто: сначала классический HID, а если он недоступен — BLE HID."
+            },
+            color = AnColors.TextSecondary,
+            fontSize = 12.sp,
+            lineHeight = 16.sp
+        )
+    }
+}
+
+@Composable
+private fun NoticeBanner(text: String) {
+    Text(
+        text = text,
+        color = Color(0xFFBFE3FF),
+        fontSize = 12.5.sp,
+        lineHeight = 17.sp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(AnColors.Blue.copy(alpha = 0.10f))
+            .border(1.dp, AnColors.Blue.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    )
+}
+
+@Composable
+private fun BleInstructions() {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(AnColors.SurfaceRaised)
+            .border(1.dp, AnColors.BorderSoft, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        BleStepLine("1", "На ПК откройте Bluetooth → «Добавить устройство».")
+        BleStepLine("2", "Выберите «an mouse» и подтвердите сопряжение.")
+        BleStepLine("3", "Когда ПК подключится, нажмите «Запустить тачпад».")
+    }
+}
+
+@Composable
+private fun BleStepLine(number: String, text: String) {
+    Row(verticalAlignment = Alignment.Top) {
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(CircleShape)
+                .background(AnColors.Accent.copy(alpha = 0.14f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = number,
+                color = AnColors.Accent,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = text,
+            color = AnColors.TextSecondary,
+            fontSize = 12.5.sp,
+            lineHeight = 17.sp
+        )
+    }
+}
+
+@Composable
+private fun DiagnosticsBlock(
+    diagnostics: String,
+    expanded: Boolean,
+    onToggle: () -> Unit
+) {
+    if (diagnostics.isBlank()) return
+    Spacer(Modifier.height(8.dp))
+    TextButton(
+        onClick = onToggle,
+        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+    ) {
+        Text(
+            text = if (expanded) "Скрыть диагностику" else "Диагностика",
+            color = AnColors.TextMuted,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+    if (expanded) {
+        Text(
+            text = diagnostics,
+            color = AnColors.TextSecondary,
+            fontSize = 10.5.sp,
+            lineHeight = 14.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(AnColors.SurfaceRaised)
+                .border(1.dp, AnColors.BorderSoft, RoundedCornerShape(12.dp))
+                .padding(horizontal = 10.dp, vertical = 9.dp)
         )
     }
 }
@@ -1470,7 +1677,7 @@ private fun CustomColorDialog(
 @Composable
 private fun FooterNote() {
     Text(
-        text = "an mouse не запрашивает интернет и не собирает данные. Нужны Android 9+ и поддержка Bluetooth HID Device на телефоне.",
+        text = "an mouse не запрашивает интернет и не собирает данные. Нужны Android 9+, Bluetooth и поддержка HID: классической или BLE (HOGP).",
         color = AnColors.TextMuted,
         fontSize = 11.5.sp,
         lineHeight = 16.sp,

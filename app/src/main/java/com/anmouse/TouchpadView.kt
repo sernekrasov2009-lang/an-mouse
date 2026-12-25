@@ -8,7 +8,6 @@ import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewConfiguration
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -35,7 +34,9 @@ class TouchpadView @JvmOverloads constructor(
     private var settings = MouseSettings()
     private val density = resources.displayMetrics.density
     private val haptics = Haptics(context)
-    private val touchSlop = max(ViewConfiguration.get(context).scaledTouchSlop.toFloat(), dp(5f))
+    // Deliberately tighter than the system touch slop: any real movement cancels
+    // the pending click, so resting/swiping fingers never produce extra clicks.
+    private val tapSlop = dp(4.5f)
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -55,6 +56,9 @@ class TouchpadView @JvmOverloads constructor(
     /** Current positions of all fingers that are down, ordered by pointer id. */
     private val activePointers = LinkedHashMap<Int, PointF>()
 
+    /** Positions of each finger at the moment the second finger touched down. */
+    private val twoFingerAnchor = HashMap<Int, PointF>()
+
     private var mode = MODE_IDLE
     private var primaryId = -1
     private var maxPointers = 0
@@ -72,6 +76,7 @@ class TouchpadView @JvmOverloads constructor(
     private var scrollLastY = 0f
     private var scrollAccumDp = 0f
     private var multiMovePx = 0f
+    private var multiTravelPx = 0f
 
     private var accumDx = 0f
     private var accumDy = 0f
@@ -133,6 +138,7 @@ class TouchpadView @JvmOverloads constructor(
         totalMovePx = 0f
         smoothedSpeed = 0f
         multiMovePx = 0f
+        multiTravelPx = 0f
         scrollAccumDp = 0f
         maxPointers = 1
         mode = MODE_TAP
@@ -163,6 +169,11 @@ class TouchpadView @JvmOverloads constructor(
             scrollLastY = centroid.y
             scrollAccumDp = 0f
             multiMovePx = 0f
+            multiTravelPx = 0f
+            twoFingerAnchor.clear()
+            for ((pointerId, point) in activePointers) {
+                twoFingerAnchor[pointerId] = PointF(point.x, point.y)
+            }
         }
     }
 
@@ -176,7 +187,7 @@ class TouchpadView @JvmOverloads constructor(
             multiMovePx = max(multiMovePx, hypot(totalX, totalY))
 
             if (mode == MODE_SCROLL_PENDING || mode == MODE_TAP || mode == MODE_MOVE) {
-                if (hypot(totalX, totalY) > touchSlop) {
+                if (hypot(totalX, totalY) > tapSlop) {
                     mode = MODE_SCROLL
                     scrollAccumDp = totalY / density
                 }
@@ -197,6 +208,14 @@ class TouchpadView @JvmOverloads constructor(
                 if (hypot(x - old.x, y - old.y) > dp(0.7f)) {
                     addTrailPoint(x, y, id, now)
                 }
+                // Largest displacement of any single finger from where it
+                // touched down: fingers moving in opposite directions (centroid
+                // barely moves) must not turn into a two-finger right click.
+                val anchor = twoFingerAnchor[id]
+                if (anchor != null) {
+                    val displacement = hypot(x - anchor.x, y - anchor.y)
+                    if (displacement > multiTravelPx) multiTravelPx = displacement
+                }
             }
         } else {
             val id = activePointers.keys.firstOrNull() ?: return
@@ -209,13 +228,21 @@ class TouchpadView @JvmOverloads constructor(
             if (id == primaryId) {
                 if (mode == MODE_TAP) {
                     totalMovePx += hypot(x - old.x, y - old.y)
-                    if (totalMovePx > touchSlop) {
+                    if (totalMovePx > tapSlop) {
                         mode = MODE_MOVE
                     }
                 }
                 if (mode == MODE_MOVE) {
                     applyMovement((x - old.x) / density, (y - old.y) / density, now)
                     addTrailPoint(x, y, id, now)
+                } else if (mode == MODE_SCROLL_PENDING) {
+                    // The second finger was lifted first; moving the remaining
+                    // finger cancels the pending right click.
+                    val anchor = twoFingerAnchor[id]
+                    if (anchor != null) {
+                        val displacement = hypot(x - anchor.x, y - anchor.y)
+                        if (displacement > multiTravelPx) multiTravelPx = displacement
+                    }
                 }
             }
             // After a multi-touch gesture leaves one finger down, ignore it until
@@ -246,6 +273,11 @@ class TouchpadView @JvmOverloads constructor(
             scrollStartY = centroid.y
             scrollLastY = centroid.y
             scrollAccumDp = 0f
+            twoFingerAnchor.clear()
+            for ((pointerId, point) in activePointers) {
+                twoFingerAnchor[pointerId] = PointF(point.x, point.y)
+            }
+            multiTravelPx = 0f
         }
     }
 
@@ -256,11 +288,14 @@ class TouchpadView @JvmOverloads constructor(
 
         if (mode == MODE_TAP && maxPointers == 1) {
             totalMovePx += hypot(x - lastX, y - lastY)
-            if (elapsed <= TAP_TIMEOUT_MS && totalMovePx <= touchSlop) {
+            val displacement = hypot(x - downX, y - downY)
+            if (elapsed <= TAP_TIMEOUT_MS && totalMovePx <= tapSlop && displacement <= tapSlop) {
                 triggerClick(LEFT_BUTTON)
             }
         } else if (mode == MODE_SCROLL_PENDING && maxPointers == 2) {
-            if (elapsed <= TWO_FINGER_TAP_TIMEOUT_MS && multiMovePx <= touchSlop && totalMovePx <= touchSlop) {
+            if (elapsed <= TWO_FINGER_TAP_TIMEOUT_MS && multiMovePx <= tapSlop &&
+                multiTravelPx <= tapSlop && totalMovePx <= tapSlop
+            ) {
                 triggerClick(RIGHT_BUTTON)
             }
         }
@@ -344,11 +379,13 @@ class TouchpadView @JvmOverloads constructor(
 
     private fun resetGesture() {
         activePointers.clear()
+        twoFingerAnchor.clear()
         mode = MODE_IDLE
         primaryId = -1
         maxPointers = 0
         totalMovePx = 0f
         multiMovePx = 0f
+        multiTravelPx = 0f
         scrollAccumDp = 0f
         accumDx = 0f
         accumDy = 0f
@@ -528,8 +565,8 @@ class TouchpadView @JvmOverloads constructor(
         private const val MODE_SCROLL_PENDING = 3
         private const val MODE_SCROLL = 4
 
-        private const val TAP_TIMEOUT_MS = 380L
-        private const val TWO_FINGER_TAP_TIMEOUT_MS = 480L
+        private const val TAP_TIMEOUT_MS = 300L
+        private const val TWO_FINGER_TAP_TIMEOUT_MS = 380L
         private const val RIPPLE_DURATION_MS = 580L
         private const val SCROLL_NOTCH_DP = 20f
 

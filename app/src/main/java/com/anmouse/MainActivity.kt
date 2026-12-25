@@ -153,6 +153,11 @@ class MainActivity : ComponentActivity() {
                         HidController.disconnect()
                     },
                     onRetryHid = { HidController.retryRegistration() },
+                    onTransportChange = { mode ->
+                        if (isDiscovering) stopScan()
+                        scanMessage = null
+                        HidController.setTransport(mode)
+                    },
                     onStart = {
                         if (HidController.state.isConnected) {
                             startActivity(Intent(this, TouchpadActivity::class.java))
@@ -162,10 +167,20 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Ask once on the very first launch; afterwards the card's button is used.
+        // Ask once on the very first launch and once more after an update that
+        // needs a new permission (BLUETOOTH_ADVERTISE for BLE HID); afterwards
+        // the card's button is used.
         window.decorView.post {
-            if (!hasPermissions && !uiPrefs.getBoolean(KEY_ASKED_PERMISSIONS, false)) {
-                uiPrefs.edit().putBoolean(KEY_ASKED_PERMISSIONS, true).apply()
+            val askedBefore = uiPrefs.getBoolean(KEY_ASKED_PERMISSIONS, false)
+            val needsAdvertise = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_ADVERTISE) !=
+                PackageManager.PERMISSION_GRANTED
+            val shouldAskAdvertise = needsAdvertise && !uiPrefs.getBoolean(KEY_ASKED_ADVERTISE, false)
+            if (!hasPermissions && (!askedBefore || shouldAskAdvertise)) {
+                uiPrefs.edit()
+                    .putBoolean(KEY_ASKED_PERMISSIONS, true)
+                    .putBoolean(KEY_ASKED_ADVERTISE, true)
+                    .apply()
                 requestBluetoothPermissions()
             }
         }
@@ -197,7 +212,8 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             arrayOf(
                 Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.BLUETOOTH_SCAN
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_ADVERTISE
             )
         } else {
             arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
@@ -397,5 +413,6 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val KEY_ASKED_PERMISSIONS = "asked_bt_permissions"
+        private const val KEY_ASKED_ADVERTISE = "asked_bt_advertise"
     }
 }
