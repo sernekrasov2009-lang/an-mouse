@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PointF
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.MotionEvent
@@ -19,6 +21,8 @@ import kotlin.math.pow
  * Gestures:
  *  - one finger drag: relative cursor movement with speed-based acceleration
  *  - one finger tap: left click
+ *  - double tap: press and hold the left button (drag lock); move the finger to
+ *    drag, a following tap releases the button
  *  - two finger drag: wheel scrolling
  *  - two finger tap: right click
  *
@@ -37,6 +41,8 @@ class TouchpadView @JvmOverloads constructor(
     // Deliberately tighter than the system touch slop: any real movement cancels
     // the pending click, so resting/swiping fingers never produce extra clicks.
     private val tapSlop = dp(4.5f)
+    // The second tap of a double tap may land slightly away from the first one.
+    private val doubleTapSlop = dp(24f)
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -45,6 +51,10 @@ class TouchpadView @JvmOverloads constructor(
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
+    }
+    private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT_BOLD
     }
 
     private data class TrailPoint(val x: Float, val y: Float, val time: Long, val pointerId: Int)
@@ -83,6 +93,15 @@ class TouchpadView @JvmOverloads constructor(
     private var pendingDx = 0
     private var pendingDy = 0
     private var flushScheduled = false
+
+    // Drag lock: double tap presses and holds the left button until the next tap.
+    private var dragHeld = false
+    private var lastTapUpTime = 0L
+    private var lastTapX = 0f
+    private var lastTapY = 0f
+    private var suppressTapUntil = 0L
+    private var suppressThisTap = false
+    private var lastConnected = true
 
     private val flushRunnable = Runnable { flushPending() }
 
@@ -141,7 +160,37 @@ class TouchpadView @JvmOverloads constructor(
         multiTravelPx = 0f
         scrollAccumDp = 0f
         maxPointers = 1
-        mode = MODE_TAP
+        suppressThisTap = false
+
+        if (dragHeld) {
+            // A new touch while the left button is held: movement drags the
+            // cursor, a clean tap releases the hold.
+            mode = MODE_TAP
+        } else {
+            val isDoubleTap = lastTapUpTime > 0L &&
+                now - lastTapUpTime <= DOUBLE_TAP_TIMEOUT_MS &&
+                hypot(x - lastTapX, y - lastTapY) <= doubleTapSlop
+            if (isDoubleTap) {
+                lastTapUpTime = 0L
+                val held = if (interactive) HidController.holdButton(LEFT_BUTTON, true) else true
+                if (held) {
+                    dragHeld = true
+                    mode = MODE_DRAG_TAP
+                    haptics.dragLock()
+                } else {
+                    mode = MODE_TAP
+                }
+            } else {
+                lastTapUpTime = 0L
+                if (now < suppressTapUntil) {
+                    // Second tap of a double tap that released the drag lock:
+                    // swallow it instead of producing a stray click.
+                    suppressThisTap = true
+                    suppressTapUntil = 0L
+                }
+                mode = MODE_TAP
+            }
+        }
 
         addRipple(x, y, now)
         addTrailPoint(x, y, id, now)
@@ -155,6 +204,12 @@ class TouchpadView @JvmOverloads constructor(
         val y = event.getY(index)
         activePointers[id] = PointF(x, y)
         maxPointers = max(maxPointers, activePointers.size)
+
+        // A second finger ends an active drag lock and starts a normal
+        // two-finger gesture (scroll or right click).
+        if (dragHeld) {
+            releaseDragLock(now, suppressNextTap = false)
+        }
 
         addRipple(x, y, now)
         addTrailPoint(x, y, id, now)
@@ -226,7 +281,7 @@ class TouchpadView @JvmOverloads constructor(
             val y = event.getY(index)
 
             if (id == primaryId) {
-                if (mode == MODE_TAP) {
+                if (mode == MODE_TAP || mode == MODE_DRAG_TAP) {
                     totalMovePx += hypot(x - old.x, y - old.y)
                     if (totalMovePx > tapSlop) {
                         mode = MODE_MOVE
@@ -286,11 +341,26 @@ class TouchpadView @JvmOverloads constructor(
         val y = event.y
         val elapsed = now - downTime
 
-        if (mode == MODE_TAP && maxPointers == 1) {
+        if (mode == MODE_DRAG_TAP && maxPointers == 1) {
+            // Second tap of a double tap: the left button stays held after the
+            // finger lifts (drag lock), so the next touch can drag.
+        } else if (mode == MODE_TAP && maxPointers == 1) {
             totalMovePx += hypot(x - lastX, y - lastY)
             val displacement = hypot(x - downX, y - downY)
             if (elapsed <= TAP_TIMEOUT_MS && totalMovePx <= tapSlop && displacement <= tapSlop) {
-                triggerClick(LEFT_BUTTON)
+                if (dragHeld) {
+                    // Tap while held: release the drag lock. The next tap within
+                    // the double-tap window is swallowed so a double tap to
+                    // release does not turn into a stray click.
+                    releaseDragLock(now, suppressNextTap = true)
+                } else if (suppressThisTap) {
+                    suppressThisTap = false
+                } else {
+                    triggerClick(LEFT_BUTTON)
+                    lastTapUpTime = now
+                    lastTapX = x
+                    lastTapY = y
+                }
             }
         } else if (mode == MODE_SCROLL_PENDING && maxPointers == 2) {
             if (elapsed <= TWO_FINGER_TAP_TIMEOUT_MS && multiMovePx <= tapSlop &&
@@ -310,6 +380,42 @@ class TouchpadView @JvmOverloads constructor(
             HidController.click(button)
         }
         if (button == LEFT_BUTTON) haptics.leftClick() else haptics.rightClick()
+    }
+
+    private fun releaseDragLock(now: Long, suppressNextTap: Boolean) {
+        if (!dragHeld) return
+        dragHeld = false
+        if (interactive) {
+            flushPending()
+            HidController.holdButton(LEFT_BUTTON, false)
+        }
+        if (suppressNextTap) {
+            suppressTapUntil = now + DOUBLE_TAP_TIMEOUT_MS
+        }
+        haptics.dragRelease()
+        invalidate()
+    }
+
+    /** Releases a held left button and clears drag-lock state (pause, destroy, connection loss). */
+    fun clearDragState() {
+        if (!dragHeld) return
+        dragHeld = false
+        lastTapUpTime = 0L
+        suppressTapUntil = 0L
+        suppressThisTap = false
+        if (interactive) {
+            flushPending()
+            HidController.holdButton(LEFT_BUTTON, false)
+        }
+        invalidate()
+    }
+
+    /** Called from the screen so a lost connection never leaves the drag lock active. */
+    fun setConnected(connected: Boolean) {
+        if (!connected && lastConnected) {
+            clearDragState()
+        }
+        lastConnected = connected
     }
 
     private fun applyMovement(dxDp: Float, dyDp: Float, now: Long) {
@@ -449,9 +555,38 @@ class TouchpadView @JvmOverloads constructor(
         if (settings.rippleEnabled) {
             drawRipples(canvas, now, effectColor)
         }
+        if (dragHeld) {
+            drawDragBadge(canvas, effectColor)
+        }
         if (needsAnimation(now)) {
             postInvalidateOnAnimation()
         }
+    }
+
+    private fun drawDragBadge(canvas: Canvas, effectColor: Int) {
+        val text = "ЛКМ зажата · тап — отпустить"
+        badgeTextPaint.textSize = dp(12.5f)
+        badgeTextPaint.color = withAlpha(effectColor, 0.96f)
+        val textWidth = badgeTextPaint.measureText(text)
+        val metrics = badgeTextPaint.fontMetrics
+        val textHeight = metrics.descent - metrics.ascent
+        val padH = dp(14f)
+        val padV = dp(8f)
+        val badgeWidth = textWidth + padH * 2f
+        val badgeHeight = textHeight + padV * 2f
+        val left = (width - badgeWidth) / 2f
+        val top = dp(26f)
+        val rect = RectF(left, top, left + badgeWidth, top + badgeHeight)
+        val radius = badgeHeight / 2f
+
+        fillPaint.color = 0xCC101820.toInt()
+        canvas.drawRoundRect(rect, radius, radius, fillPaint)
+        strokePaint.color = withAlpha(effectColor, 0.55f)
+        strokePaint.strokeWidth = dp(1.2f)
+        canvas.drawRoundRect(rect, radius, radius, strokePaint)
+
+        val baseline = top + padV - metrics.ascent
+        canvas.drawText(text, width / 2f, baseline, badgeTextPaint)
     }
 
     private fun drawTrail(canvas: Canvas, now: Long, effectColor: Int) {
@@ -553,6 +688,7 @@ class TouchpadView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        clearDragState()
         removeCallbacks(flushRunnable)
         flushScheduled = false
         super.onDetachedFromWindow()
@@ -564,9 +700,11 @@ class TouchpadView @JvmOverloads constructor(
         private const val MODE_MOVE = 2
         private const val MODE_SCROLL_PENDING = 3
         private const val MODE_SCROLL = 4
+        private const val MODE_DRAG_TAP = 5
 
         private const val TAP_TIMEOUT_MS = 300L
         private const val TWO_FINGER_TAP_TIMEOUT_MS = 380L
+        private const val DOUBLE_TAP_TIMEOUT_MS = 320L
         private const val RIPPLE_DURATION_MS = 580L
         private const val SCROLL_NOTCH_DP = 20f
 

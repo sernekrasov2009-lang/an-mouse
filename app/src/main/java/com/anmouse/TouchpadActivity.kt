@@ -37,6 +37,8 @@ import androidx.core.view.WindowInsetsControllerCompat
  */
 class TouchpadActivity : ComponentActivity() {
 
+    private var touchpadView: TouchpadView? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -48,7 +50,8 @@ class TouchpadActivity : ComponentActivity() {
         setContent {
             TouchpadScreen(
                 settings = settings,
-                onExit = { finish() }
+                onExit = { finish() },
+                onViewCreated = { touchpadView = it }
             )
         }
     }
@@ -116,7 +119,16 @@ class TouchpadActivity : ComponentActivity() {
         }
     }
 
+    override fun onPause() {
+        // Leaving the touchpad must never leave a mouse button pressed on the PC.
+        touchpadView?.clearDragState()
+        HidController.cancelPendingClick()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        touchpadView?.clearDragState()
+        touchpadView = null
         HidController.cancelPendingClick()
         super.onDestroy()
     }
@@ -125,7 +137,8 @@ class TouchpadActivity : ComponentActivity() {
 @Composable
 private fun TouchpadScreen(
     settings: MouseSettings,
-    onExit: () -> Unit
+    onExit: () -> Unit,
+    onViewCreated: (TouchpadView) -> Unit = {}
 ) {
     val hidState = HidController.state
     val connected = hidState.isConnected
@@ -154,9 +167,15 @@ private fun TouchpadScreen(
     Box(modifier = Modifier.fillMaxSize()) {
         AndroidView(
             factory = { context ->
-                TouchpadView(context, interactive = true).also { it.applySettings(settings) }
+                TouchpadView(context, interactive = true).also {
+                    it.applySettings(settings)
+                    onViewCreated(it)
+                }
             },
-            update = { view -> view.applySettings(settings) },
+            update = { view ->
+                view.applySettings(settings)
+                view.setConnected(connected)
+            },
             modifier = Modifier.fillMaxSize()
         )
     }

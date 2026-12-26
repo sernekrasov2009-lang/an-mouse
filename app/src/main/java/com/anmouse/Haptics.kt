@@ -51,6 +51,18 @@ class Haptics(context: Context) {
         vibrate(VibrationEffect.createOneShot(5L, 55))
     }
 
+    fun dragLock() {
+        if (!enabled) return
+        val timings = longArrayOf(0L, 14L, 46L, 22L)
+        val amplitudes = intArrayOf(0, 120, 0, 180)
+        vibrate(VibrationEffect.createWaveform(timings, amplitudes, -1))
+    }
+
+    fun dragRelease() {
+        if (!enabled) return
+        vibrate(VibrationEffect.createOneShot(16L, 110))
+    }
+
     private fun vibrate(effect: VibrationEffect) {
         if (!available) return
         try {

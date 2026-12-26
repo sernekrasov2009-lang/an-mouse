@@ -1274,6 +1274,32 @@ internal object BleHid {
         }
     }
 
+    /**
+     * Presses and holds [button] without auto-release (drag lock), or releases
+     * the held button. Returns true when the requested state was applied.
+     */
+    fun holdButton(button: Int, hold: Boolean): Boolean {
+        if (!state.isConnected) return false
+        clickGeneration += 1
+        if (!hold) {
+            if (pressedButtons != 0) {
+                sendMouse(0, 0, 0, 0)
+                pressedButtons = 0
+            }
+            return true
+        }
+        if (pressedButtons != 0 && pressedButtons != button) {
+            sendMouse(0, 0, 0, 0)
+            pressedButtons = 0
+        }
+        if (pressedButtons == button) return true
+        if (sendMouse(button, 0, 0, 0)) {
+            pressedButtons = button
+            return true
+        }
+        return false
+    }
+
     fun cancelPendingClick() {
         clickGeneration += 1
         if (pressedButtons != 0) {

@@ -179,6 +179,17 @@ object HidController {
         if (currentTransport == TRANSPORT_BLE) BleHid.click(button) else ClassicHid.click(button)
     }
 
+    /**
+     * Presses and holds [button] without auto-release (drag lock), or releases
+     * the held button. Returns true when the requested state was applied.
+     */
+    fun holdButton(button: Int, hold: Boolean): Boolean =
+        if (currentTransport == TRANSPORT_BLE) {
+            BleHid.holdButton(button, hold)
+        } else {
+            ClassicHid.holdButton(button, hold)
+        }
+
     fun moveBy(dxCounts: Int, dyCounts: Int) {
         if (currentTransport == TRANSPORT_BLE) BleHid.moveBy(dxCounts, dyCounts) else ClassicHid.moveBy(dxCounts, dyCounts)
     }
