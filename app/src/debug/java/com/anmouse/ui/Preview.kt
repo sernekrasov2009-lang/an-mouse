@@ -240,7 +240,7 @@ fun SettingsBleConnectedPreview() {
     name = "Full",
     showBackground = true,
     widthDp = 412,
-    heightDp = 2320,
+    heightDp = 2250,
     backgroundColor = 0xFF070A0E
 )
 @Composable
@@ -295,17 +295,17 @@ private const val SAMPLE_DIAGNOSTICS =
     "mode: auto (active: classic)\n" +
         "phone: Xiaomi rain, Android 13 (SDK 33)\n" +
         "— classic —\n" +
-        "classic: attempt 1/2 (combo/3btn)\n" +
-        "classic: registerApp=true (combo/3btn), waiting for callback\n" +
-        "classic: registered (combo/3btn)\n" +
+        "classic: attempt 1/4 (mouse/3btn)\n" +
+        "classic: registerApp=true (mouse/3btn), waiting for callback\n" +
+        "classic: registered (mouse/3btn)\n" +
         "classic: connected to 71:13"
 
 private const val SAMPLE_BLE_DIAGNOSTICS =
     "mode: auto (active: ble)\n" +
         "phone: samsung SM-A266B, Android 16 (SDK 36)\n" +
         "— classic —\n" +
-        "classic: attempt 1/2 (combo/3btn)\n" +
-        "classic: registerApp=true (combo/3btn), waiting for callback\n" +
+        "classic: attempt 1/2 (mouse/3btn)\n" +
+        "classic: registerApp=true (mouse/3btn), waiting for callback\n" +
         "classic: no onAppStatusChanged within 4000 ms\n" +
         "classic: attempt 2/2 (combo/3btn/qos)\n" +
         "classic: registerApp=false (combo/3btn/qos)\n" +
@@ -319,7 +319,4 @@ private const val SAMPLE_BLE_DIAGNOSTICS =
         "ble: service 180A added status=0\n" +
         "ble: services ready\n" +
         "ble: startAdvertising requested=true\n" +
-        "ble: advertising started\n" +
-        "ble: host connected (bond=2)\n" +
-        "ble: report notifications enabled\n" +
-        "ble: keyboard report notifications enabled"
+        "ble: advertising started"

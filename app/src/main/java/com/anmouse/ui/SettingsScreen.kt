@@ -281,7 +281,7 @@ private fun Header() {
                 .padding(horizontal = 10.dp, vertical = 5.dp)
         ) {
             Text(
-                text = "v1.1.3",
+                text = "v1.1.4",
                 color = AnColors.TextMuted,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
@@ -1102,7 +1102,6 @@ private fun ControlsSection(
                 GestureHintLine("1 палец", "курсор · тап — ЛКМ")
                 GestureHintLine("2 тапа", "зажать и вести — перетаскивание")
                 GestureHintLine("2 пальца", "прокрутка · тап двумя — ПКМ")
-                GestureHintLine("Щипок", "свести-развести — масштаб")
             }
 
             CardDivider()

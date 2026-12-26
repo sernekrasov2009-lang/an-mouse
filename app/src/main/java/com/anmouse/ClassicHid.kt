@@ -52,13 +52,9 @@ internal object ClassicHid {
         val useQos: Boolean
     )
 
-    // Composite (mouse + keyboard for Ctrl+wheel zoom) variants go first so the
-    // first two AUTO attempts prefer a descriptor that supports zoom; mouse-only
-    // variants remain as a last-resort fallback for explicit "Classic" mode.
     private val VARIANTS = listOf(
-        RegistrationVariant("combo/3btn", BluetoothHidDevice.SUBCLASS1_COMBO, MouseReport.DESCRIPTOR_COMBO_3_BUTTON, false),
-        RegistrationVariant("combo/3btn/qos", BluetoothHidDevice.SUBCLASS1_COMBO, MouseReport.DESCRIPTOR_COMBO_3_BUTTON, true),
         RegistrationVariant("mouse/3btn", BluetoothHidDevice.SUBCLASS1_MOUSE, MouseReport.DESCRIPTOR_3_BUTTON, false),
+        RegistrationVariant("combo/3btn/qos", BluetoothHidDevice.SUBCLASS1_COMBO, MouseReport.DESCRIPTOR_3_BUTTON, true),
         RegistrationVariant("mouse/3btn/qos", BluetoothHidDevice.SUBCLASS1_MOUSE, MouseReport.DESCRIPTOR_3_BUTTON, true),
         RegistrationVariant("generic/3btn", BluetoothHidDevice.SUBCLASS1_NONE, MouseReport.DESCRIPTOR_3_BUTTON, false)
     )
@@ -96,12 +92,6 @@ internal object ClassicHid {
     private var pressedButtons = 0
     private var clickGeneration = 0
     private var bootProtocol = false
-    private var ctrlHeld = false
-    private var zoomSkipLogged = false
-
-    /** True when the registered variant carries the keyboard Report ID 2 collection. */
-    private val hasKeyboardDescriptor: Boolean
-        get() = registeredVariant?.startsWith("combo/") == true
 
     private var attemptIndex = 0
     private var registeredVariant: String? = null
@@ -192,12 +182,7 @@ internal object ClassicHid {
                 if (gen != generation) return@post
                 try {
                     if (type == BluetoothHidDevice.REPORT_TYPE_INPUT) {
-                        val reportSize = when (id.toInt()) {
-                            MouseReport.REPORT_ID_KEYBOARD -> 8
-                            MouseReport.REPORT_ID_MOUSE -> 4
-                            else -> if (bufferSize in 1..8) bufferSize else 4
-                        }
-                        val report = ByteArray(reportSize)
+                        val report = ByteArray(if (bufferSize in 1..8) bufferSize else 4)
                         hidDevice?.replyReport(device, type, id, report)
                     } else {
                         hidDevice?.reportError(device, BluetoothHidDevice.ERROR_RSP_UNSUPPORTED_REQ)
@@ -315,7 +300,6 @@ internal object ClassicHid {
         bootProtocol = false
         attemptIndex = 0
         registeredVariant = null
-        zoomSkipLogged = false
         abnormalUnregisters = 0
         state = state.copy(
             registered = false,
@@ -351,9 +335,6 @@ internal object ClassicHid {
         closeCurrentProxy()
         registering = false
         attemptIndex = 0
-        registeredVariant = null
-        ctrlHeld = false
-        zoomSkipLogged = false
         lastFailure = ""
         lastFailureKind = KIND_UNKNOWN
         abnormalUnregisters = 0
@@ -653,7 +634,6 @@ internal object ClassicHid {
         connectedDevice = null
         connectingDevice = null
         pressedButtons = 0
-        ctrlHeld = false
         clickGeneration += 1
     }
 
@@ -863,7 +843,6 @@ internal object ClassicHid {
             if (connectedDevice?.address == target.address) connectedDevice = null
             bootProtocol = false
             pressedButtons = 0
-            ctrlHeld = false
             clickGeneration += 1
             state = state.copy(
                 connectionState = BluetoothHidDevice.STATE_DISCONNECTED,
@@ -928,49 +907,6 @@ internal object ClassicHid {
             sendMouse(0, 0, 0, 0)
             pressedButtons = 0
         }
-        if (ctrlHeld) {
-            ctrlHeld = false
-            sendKeyboard(0)
-        }
-    }
-
-    /**
-     * Holds or releases Left Ctrl in the keyboard report while pinch-to-zoom is
-     * active. Returns false when the registered mouse-only fallback variant has
-     * no keyboard collection.
-     */
-    fun setZoomModifier(hold: Boolean): Boolean {
-        if (!state.isConnected) return false
-        if (hold) {
-            if (ctrlHeld) return true
-            if (!hasKeyboardDescriptor) {
-                if (!zoomSkipLogged) {
-                    zoomSkipLogged = true
-                    diagAdd("classic: zoom unavailable (mouse-only fallback descriptor)")
-                }
-                return false
-            }
-            if (!sendKeyboard(MouseReport.MODIFIER_LEFT_CTRL)) return false
-            ctrlHeld = true
-            return true
-        }
-        if (!ctrlHeld) return true
-        ctrlHeld = false
-        sendKeyboard(0)
-        return true
-    }
-
-    /** Pinch zoom: wheel notches sent while Left Ctrl is held (Ctrl + wheel). */
-    fun zoomBy(notches: Int) {
-        if (!state.isConnected || !ctrlHeld || notches == 0) return
-        var remaining = notches
-        var guard = 0
-        while (remaining != 0 && guard < 32) {
-            val step = remaining.coerceIn(-127, 127)
-            if (!sendMouse(pressedButtons, 0, 0, step)) break
-            remaining -= step
-            guard += 1
-        }
     }
 
     /** Moves the pointer by relative counts, splitting values that exceed the HID range. */
@@ -1017,29 +953,8 @@ internal object ClassicHid {
         } else {
             byteArrayOf(buttonByte, dxByte, dyByte, wheel.coerceIn(-127, 127).toByte())
         }
-        // The composite descriptor prefixes mouse reports with Report ID 1;
-        // the mouse-only fallback descriptor has no Report ID (id 0).
-        val reportId = if (!bootProtocol && hasKeyboardDescriptor) MouseReport.REPORT_ID_MOUSE else 0
         return try {
-            hid.sendReport(device, reportId, report)
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    /**
-     * Sends an 8-byte keyboard report (Report ID 2) carrying only modifier
-     * bits, no key codes. Used to hold Left Ctrl around pinch zoom wheel reports.
-     */
-    @SuppressLint("MissingPermission")
-    private fun sendKeyboard(modifierMask: Int): Boolean {
-        if (!state.isConnected || !hasKeyboardDescriptor || bootProtocol) return false
-        val hid = hidDevice ?: return false
-        val device = connectedDevice ?: return false
-        val report = ByteArray(8)
-        report[0] = (modifierMask and 0xFF).toByte()
-        return try {
-            hid.sendReport(device, MouseReport.REPORT_ID_KEYBOARD, report)
+            hid.sendReport(device, 0, report)
         } catch (_: Throwable) {
             false
         }
@@ -1058,7 +973,6 @@ internal object ClassicHid {
                 generation += 1
                 clearConnection()
                 bootProtocol = false
-                registeredVariant = null
                 state = state.copy(
                     registered = false,
                     connectionState = BluetoothHidDevice.STATE_DISCONNECTED,
@@ -1153,8 +1067,6 @@ internal object ClassicHid {
         pendingConnectDevice = null
         pendingBondDevice = null
         pressedButtons = 0
-        ctrlHeld = false
-        zoomSkipLogged = false
         clickGeneration += 1
         diagAdd("classic: connected to ${device.address.takeLast(5)}")
         state = state.copy(
@@ -1187,7 +1099,6 @@ internal object ClassicHid {
         if (isConnectedDevice) {
             connectedDevice = null
             pressedButtons = 0
-            ctrlHeld = false
             clickGeneration += 1
             bootProtocol = false
         }

@@ -198,23 +198,6 @@ object HidController {
         if (currentTransport == TRANSPORT_BLE) BleHid.scrollBy(notches) else ClassicHid.scrollBy(notches)
     }
 
-    /**
-     * Holds or releases Left Ctrl for pinch-to-zoom. Returns true when the
-     * active transport can hold the modifier (composite HID descriptor and,
-     * for BLE, keyboard report notifications enabled).
-     */
-    fun setZoomModifier(hold: Boolean): Boolean =
-        if (currentTransport == TRANSPORT_BLE) {
-            BleHid.setZoomModifier(hold)
-        } else {
-            ClassicHid.setZoomModifier(hold)
-        }
-
-    /** Pinch zoom: wheel notches sent while Left Ctrl is held (Ctrl + wheel). */
-    fun zoomBy(notches: Int) {
-        if (currentTransport == TRANSPORT_BLE) BleHid.zoomBy(notches) else ClassicHid.zoomBy(notches)
-    }
-
     fun cancelPendingClick() {
         ClassicHid.cancelPendingClick()
         BleHid.cancelPendingClick()
