@@ -21,6 +21,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -29,6 +30,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import java.util.Locale
 import java.util.UUID
 
@@ -39,6 +41,11 @@ import java.util.UUID
  * Works without root and, unlike classic BluetoothHidDevice, does not depend on
  * the vendor's HID Device profile implementation. The phone advertises as
  * "an mouse"; the PC connects from its Bluetooth "Add device" dialog.
+ *
+ * GATT services are added strictly one at a time: the Android framework keeps
+ * a single pending service (mPendingService) and overwrites it on every
+ * addService() call, so calling addService() twice in a row drops the first
+ * onServiceAdded() callback and the setup times out.
  */
 @Suppress("DEPRECATION")
 internal object BleHid {
@@ -46,15 +53,22 @@ internal object BleHid {
     private const val KEY_ORIGINAL_NAME = "ble_original_name"
     private const val ADAPTER_NAME = "an mouse"
     private const val CLICK_HOLD_MS = 60L
-    private const val SERVICE_ADD_TIMEOUT_MS = 3000L
+    private const val SERVICE_ADD_TIMEOUT_MS = 6000L
     private const val RE_ADVERTISE_DELAY_MS = 400L
     private val ADV_RETRY_DELAYS_MS = longArrayOf(500L, 1200L, 2500L)
 
     private const val PROTOCOL_BOOT: Byte = 0x00
     private const val PROTOCOL_REPORT: Byte = 0x01
 
+    private const val STAGE_IDLE = 0
+    private const val STAGE_HID = 1
+    private const val STAGE_INFO = 2
+    private const val STAGE_BATTERY = 3
+    private const val STAGE_DONE = 4
+
     private const val MANUFACTURER_NAME = "an mouse"
     private const val MODEL_NUMBER = "an mouse touchpad"
+    private const val SERIAL_NUMBER = "ANMOUSE-0001"
 
     private fun btUuid(shortUuid: Int): UUID = UUID.fromString(
         "0000" + String.format(Locale.ROOT, "%04x", shortUuid) + "-0000-1000-8000-00805f9b34fb"
@@ -62,22 +76,27 @@ internal object BleHid {
 
     private val HID_SERVICE_UUID: UUID = btUuid(0x1812)
     private val DEVICE_INFO_SERVICE_UUID: UUID = btUuid(0x180A)
+    private val BATTERY_SERVICE_UUID: UUID = btUuid(0x180F)
 
     private val HID_INFO_UUID: UUID = btUuid(0x2A4A)
     private val REPORT_MAP_UUID: UUID = btUuid(0x2A4B)
     private val CONTROL_POINT_UUID: UUID = btUuid(0x2A4C)
     private val REPORT_UUID: UUID = btUuid(0x2A4D)
     private val PROTOCOL_MODE_UUID: UUID = btUuid(0x2A4E)
-    private val BOOT_MOUSE_INPUT_UUID: UUID = btUuid(0x2A33)
     private val CCCD_UUID: UUID = btUuid(0x2902)
     private val REPORT_REFERENCE_UUID: UUID = btUuid(0x2908)
 
     private val MANUFACTURER_NAME_UUID: UUID = btUuid(0x2A29)
     private val MODEL_NUMBER_UUID: UUID = btUuid(0x2A24)
+    private val SERIAL_NUMBER_UUID: UUID = btUuid(0x2A25)
     private val PNP_ID_UUID: UUID = btUuid(0x2A50)
 
-    // HID Information: bcdHID 1.11, country 0, flags 0x02 (normally connectable).
-    private val HID_INFO_VALUE = byteArrayOf(0x11, 0x01, 0x00, 0x02)
+    private val BATTERY_LEVEL_UUID: UUID = btUuid(0x2A19)
+
+    // HID Information: bcdHID 1.11, country 0, flags 0x03 (RemoteWake + NormallyConnectable).
+    private val HID_INFO_VALUE = byteArrayOf(0x11, 0x01, 0x00, 0x03)
+    // Report Map: 3-button mouse with wheel.
+    private val REPORT_MAP_VALUE: ByteArray = MouseReport.DESCRIPTOR_3_BUTTON.copyOf()
     // Report Reference: report ID 0, report type 1 (input).
     private val REPORT_REFERENCE_VALUE = byteArrayOf(0x00, 0x01)
     // PnP ID: vendor ID source (USB), vendor 0x0912, product 0x0100, version 0x0001.
@@ -104,15 +123,18 @@ internal object BleHid {
 
     private var hidService: BluetoothGattService? = null
     private var devInfoService: BluetoothGattService? = null
+    private var batteryService: BluetoothGattService? = null
     private var reportChar: BluetoothGattCharacteristic? = null
-    private var bootChar: BluetoothGattCharacteristic? = null
     private var protocolChar: BluetoothGattCharacteristic? = null
     private var reportCccd: BluetoothGattDescriptor? = null
-    private var bootCccd: BluetoothGattDescriptor? = null
+    private var batteryCccd: BluetoothGattDescriptor? = null
 
     private var wanted = false
     private var starting = false
     private var servicesAdded = false
+    private var addStage = STAGE_IDLE
+    private var pendingServiceUuid: UUID? = null
+    private var serverGeneration = 0
     private var advertising = false
     private var advRetryPending = false
     private var advAttempt = 0
@@ -121,11 +143,12 @@ internal object BleHid {
 
     private var connectedDevice: BluetoothDevice? = null
     private var protocolMode: Byte = PROTOCOL_REPORT
-    private var notifyEnabled = false
+    private var reportNotifyEnabled = false
+    private var reportCccdValue: ByteArray = byteArrayOf(0x00, 0x00)
+    private var batteryCccdValue: ByteArray = byteArrayOf(0x00, 0x00)
     private var pressedButtons = 0
     private var clickGeneration = 0
     private var currentReport: ByteArray = ByteArray(4)
-    private var currentBootReport: ByteArray = ByteArray(3)
 
     private var serviceWatchdog: Runnable? = null
     private var advRetryRunnable: Runnable? = null
@@ -133,11 +156,17 @@ internal object BleHid {
 
     private val systemReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
-            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
-                BluetoothAdapter.STATE_ON -> onBluetoothTurnedOn()
-                BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> onBluetoothTurnedOff()
-                else -> Unit
+            when (intent.action) {
+                BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                        BluetoothAdapter.STATE_ON -> onBluetoothTurnedOn()
+                        BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> onBluetoothTurnedOff()
+                        else -> Unit
+                    }
+                }
+
+                BluetoothDevice.ACTION_PAIRING_REQUEST -> handlePairingRequest(intent)
+                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> handleBondStateChanged(intent)
             }
         }
     }
@@ -145,17 +174,16 @@ internal object BleHid {
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
             mainHandler?.post {
+                if (!wanted || connectedDevice != null) return@post
                 advertising = true
                 advRetryPending = false
                 advAttempt = 0
                 diagAdd("ble: advertising started")
-                if (connectedDevice == null) {
-                    state = state.copy(
-                        registered = true,
-                        error = null,
-                        waitingForHost = true
-                    )
-                }
+                state = state.copy(
+                    registered = true,
+                    error = null,
+                    waitingForHost = true
+                )
             }
         }
 
@@ -168,13 +196,20 @@ internal object BleHid {
         }
     }
 
-    private val gattCallback = object : BluetoothGattServerCallback() {
+    /**
+     * Builds a fresh GATT callback bound to a server generation so callbacks
+     * from a closed/restarted server can never touch the new state.
+     */
+    private fun createGattCallback(gen: Int) = object : BluetoothGattServerCallback() {
         override fun onServiceAdded(status: Int, service: BluetoothGattService) {
-            mainHandler?.post { handleServiceAdded(status, service) }
+            mainHandler?.post {
+                if (gen == serverGeneration) handleServiceAdded(gen, status, service)
+            }
         }
 
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             mainHandler?.post {
+                if (gen != serverGeneration) return@post
                 when (newState) {
                     BluetoothGatt.STATE_CONNECTED -> handleConnected(device)
                     BluetoothGatt.STATE_DISCONNECTED -> handleDisconnected(device)
@@ -190,13 +225,9 @@ internal object BleHid {
             characteristic: BluetoothGattCharacteristic
         ) {
             mainHandler?.post {
-                val value = characteristic.value ?: ByteArray(0)
-                val status = if (offset > value.size) {
-                    BluetoothGatt.GATT_INVALID_OFFSET
-                } else {
-                    BluetoothGatt.GATT_SUCCESS
+                if (gen == serverGeneration) {
+                    handleCharacteristicRead(device, requestId, offset, characteristic)
                 }
-                sendResponse(device, requestId, status, offset, value)
             }
         }
 
@@ -210,7 +241,11 @@ internal object BleHid {
             value: ByteArray
         ) {
             mainHandler?.post {
-                handleCharacteristicWrite(device, requestId, characteristic, responseNeeded, value)
+                if (gen == serverGeneration) {
+                    handleCharacteristicWrite(
+                        device, requestId, characteristic, responseNeeded, value
+                    )
+                }
             }
         }
 
@@ -221,13 +256,9 @@ internal object BleHid {
             descriptor: BluetoothGattDescriptor
         ) {
             mainHandler?.post {
-                val value = descriptor.value ?: ByteArray(0)
-                val status = if (offset > value.size) {
-                    BluetoothGatt.GATT_INVALID_OFFSET
-                } else {
-                    BluetoothGatt.GATT_SUCCESS
+                if (gen == serverGeneration) {
+                    handleDescriptorRead(device, requestId, offset, descriptor)
                 }
-                sendResponse(device, requestId, status, offset, value)
             }
         }
 
@@ -241,7 +272,17 @@ internal object BleHid {
             value: ByteArray
         ) {
             mainHandler?.post {
-                handleDescriptorWrite(device, requestId, descriptor, responseNeeded, value)
+                if (gen == serverGeneration) {
+                    handleDescriptorWrite(device, requestId, descriptor, responseNeeded, value)
+                }
+            }
+        }
+
+        override fun onExecuteWrite(device: BluetoothDevice, requestId: Int, execute: Boolean) {
+            mainHandler?.post {
+                if (gen == serverGeneration) {
+                    sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, ByteArray(0))
+                }
             }
         }
 
@@ -250,7 +291,9 @@ internal object BleHid {
         }
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
-            mainHandler?.post { diagAdd("ble: mtu $mtu") }
+            mainHandler?.post {
+                if (gen == serverGeneration) diagAdd("ble: mtu $mtu")
+            }
         }
     }
 
@@ -270,6 +313,8 @@ internal object BleHid {
         adapter = btAdapter
         val filter = IntentFilter().apply {
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_PAIRING_REQUEST)
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
         }
         ContextCompat.registerReceiver(app, systemReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
         initialized = true
@@ -309,9 +354,10 @@ internal object BleHid {
         pressedButtons = 0
         clickGeneration += 1
         protocolMode = PROTOCOL_REPORT
-        notifyEnabled = false
+        reportNotifyEnabled = false
+        reportCccdValue = byteArrayOf(0x00, 0x00)
+        batteryCccdValue = byteArrayOf(0x00, 0x00)
         currentReport = ByteArray(4)
-        currentBootReport = ByteArray(3)
         advAttempt = 0
         lastError = ""
         state = state.copy(
@@ -366,7 +412,7 @@ internal object BleHid {
     }
 
     // ---------------------------------------------------------------------
-    // GATT server lifecycle
+    // GATT server lifecycle (services are added strictly sequentially)
     // ---------------------------------------------------------------------
 
     @SuppressLint("MissingPermission")
@@ -384,11 +430,15 @@ internal object BleHid {
             return
         }
         starting = true
+        addStage = STAGE_IDLE
+        pendingServiceUuid = null
         lastError = ""
         diagAdd("ble: opening GATT server")
         renameForAdvertising()
+        serverGeneration += 1
+        val gen = serverGeneration
         val server = try {
-            mgr.openGattServer(ctx, gattCallback)
+            mgr.openGattServer(ctx, createGattCallback(gen))
         } catch (e: SecurityException) {
             diagAdd("ble: openGattServer permission denied")
             starting = false
@@ -413,147 +463,210 @@ internal object BleHid {
             fail("Не удалось собрать BLE HID-сервис")
             return
         }
-        val hid = hidService
-        val dis = devInfoService
-        val hidAdded = try {
-            hid != null && server.addService(hid)
-        } catch (e: Throwable) {
-            diagAdd("ble: addService hid threw ${e.javaClass.simpleName}")
-            false
-        }
-        val disAdded = try {
-            dis != null && server.addService(dis)
-        } catch (_: Throwable) {
-            false
-        }
-        diagAdd("ble: addService hid=$hidAdded info=$disAdded")
-        if (!hidAdded) {
-            starting = false
-            teardownServer()
-            fail("Не удалось добавить BLE HID-сервис на этом телефоне")
-            return
-        }
-        scheduleServiceWatchdog()
+        requestServiceAdd(gen, STAGE_HID)
     }
 
     private fun buildServices(): Boolean {
+        val encryptedRead = BluetoothGattCharacteristic.PERMISSION_READ_ENCRYPTED
+        val encryptedWrite = BluetoothGattCharacteristic.PERMISSION_WRITE_ENCRYPTED
+        val encryptedReadWrite = encryptedRead or encryptedWrite
+
         val hid = BluetoothGattService(HID_SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
 
         val hidInfo = BluetoothGattCharacteristic(
             HID_INFO_UUID,
             BluetoothGattCharacteristic.PROPERTY_READ,
-            BluetoothGattCharacteristic.PERMISSION_READ
+            encryptedRead
         ).apply { value = HID_INFO_VALUE }
 
         val reportMap = BluetoothGattCharacteristic(
             REPORT_MAP_UUID,
             BluetoothGattCharacteristic.PROPERTY_READ,
-            BluetoothGattCharacteristic.PERMISSION_READ
-        ).apply { value = MouseReport.DESCRIPTOR_3_BUTTON }
+            encryptedRead
+        ).apply { value = REPORT_MAP_VALUE.copyOf() }
 
         val controlPoint = BluetoothGattCharacteristic(
             CONTROL_POINT_UUID,
             BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
-            BluetoothGattCharacteristic.PERMISSION_WRITE
-        )
+            encryptedWrite
+        ).apply { writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE }
 
         val proto = BluetoothGattCharacteristic(
             PROTOCOL_MODE_UUID,
             BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
-            BluetoothGattCharacteristic.PERMISSION_READ or BluetoothGattCharacteristic.PERMISSION_WRITE
-        ).apply { value = byteArrayOf(PROTOCOL_REPORT) }
+            encryptedReadWrite
+        ).apply {
+            writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            value = byteArrayOf(PROTOCOL_REPORT)
+        }
 
         val report = BluetoothGattCharacteristic(
             REPORT_UUID,
             BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-            BluetoothGattCharacteristic.PERMISSION_READ
-        ).apply { value = currentReport }
+            encryptedRead
+        ).apply { value = currentReport.copyOf() }
 
         val reportRef = BluetoothGattDescriptor(
             REPORT_REFERENCE_UUID,
-            BluetoothGattDescriptor.PERMISSION_READ
+            BluetoothGattDescriptor.PERMISSION_READ_ENCRYPTED or BluetoothGattDescriptor.PERMISSION_WRITE_ENCRYPTED
         ).apply { value = REPORT_REFERENCE_VALUE }
 
         val reportCccdDesc = BluetoothGattDescriptor(
             CCCD_UUID,
-            BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
-        ).apply { value = byteArrayOf(0x00, 0x00) }
-
-        val boot = BluetoothGattCharacteristic(
-            BOOT_MOUSE_INPUT_UUID,
-            BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-            BluetoothGattCharacteristic.PERMISSION_READ
-        ).apply { value = currentBootReport }
-
-        val bootCccdDesc = BluetoothGattDescriptor(
-            CCCD_UUID,
-            BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
+            BluetoothGattDescriptor.PERMISSION_READ_ENCRYPTED or BluetoothGattDescriptor.PERMISSION_WRITE_ENCRYPTED
         ).apply { value = byteArrayOf(0x00, 0x00) }
 
         report.addDescriptor(reportRef)
         report.addDescriptor(reportCccdDesc)
-        boot.addDescriptor(bootCccdDesc)
 
         val hidOk = hid.addCharacteristic(hidInfo) &&
             hid.addCharacteristic(reportMap) &&
             hid.addCharacteristic(controlPoint) &&
             hid.addCharacteristic(proto) &&
-            hid.addCharacteristic(report) &&
-            hid.addCharacteristic(boot)
+            hid.addCharacteristic(report)
 
         val info = BluetoothGattService(DEVICE_INFO_SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
         val manufacturer = BluetoothGattCharacteristic(
             MANUFACTURER_NAME_UUID,
             BluetoothGattCharacteristic.PROPERTY_READ,
-            BluetoothGattCharacteristic.PERMISSION_READ
+            encryptedRead
         ).apply { value = MANUFACTURER_NAME.toByteArray(Charsets.UTF_8) }
         val model = BluetoothGattCharacteristic(
             MODEL_NUMBER_UUID,
             BluetoothGattCharacteristic.PROPERTY_READ,
-            BluetoothGattCharacteristic.PERMISSION_READ
+            encryptedRead
         ).apply { value = MODEL_NUMBER.toByteArray(Charsets.UTF_8) }
+        val serial = BluetoothGattCharacteristic(
+            SERIAL_NUMBER_UUID,
+            BluetoothGattCharacteristic.PROPERTY_READ,
+            encryptedRead
+        ).apply { value = SERIAL_NUMBER.toByteArray(Charsets.UTF_8) }
         val pnp = BluetoothGattCharacteristic(
             PNP_ID_UUID,
             BluetoothGattCharacteristic.PROPERTY_READ,
-            BluetoothGattCharacteristic.PERMISSION_READ
+            encryptedRead
         ).apply { value = PNP_ID_VALUE }
         val infoOk = info.addCharacteristic(manufacturer) &&
             info.addCharacteristic(model) &&
+            info.addCharacteristic(serial) &&
             info.addCharacteristic(pnp)
+
+        val battery = BluetoothGattService(BATTERY_SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+        val batteryLevel = BluetoothGattCharacteristic(
+            BATTERY_LEVEL_UUID,
+            BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            encryptedRead
+        ).apply { value = byteArrayOf(readBatteryLevel()) }
+        val batteryCccdDesc = BluetoothGattDescriptor(
+            CCCD_UUID,
+            BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
+        ).apply { value = byteArrayOf(0x00, 0x00) }
+        batteryLevel.addDescriptor(batteryCccdDesc)
+        val batteryOk = battery.addCharacteristic(batteryLevel)
+
+        if (!hidOk || !infoOk) return false
 
         hidService = hid
         devInfoService = info
+        batteryService = if (batteryOk) battery else null
         protocolChar = proto
         reportChar = report
-        bootChar = boot
         reportCccd = reportCccdDesc
-        bootCccd = bootCccdDesc
-        return hidOk && infoOk
+        batteryCccd = if (batteryOk) batteryCccdDesc else null
+        return true
     }
 
-    private fun handleServiceAdded(status: Int, service: BluetoothGattService) {
-        if (service.uuid != HID_SERVICE_UUID) return
-        if (!wanted || gattServer == null) return
-        if (status != BluetoothGatt.GATT_SUCCESS) {
-            diagAdd("ble: HID service add failed (status $status)")
-            starting = false
-            teardownServer()
-            fail("Не удалось добавить BLE HID-сервис на этом телефоне")
+    @SuppressLint("MissingPermission")
+    private fun requestServiceAdd(gen: Int, stage: Int) {
+        val server = gattServer
+        if (gen != serverGeneration || server == null || !wanted) return
+        val service = when (stage) {
+            STAGE_HID -> hidService
+            STAGE_INFO -> devInfoService
+            STAGE_BATTERY -> batteryService
+            else -> null
+        }
+        if (service == null) {
+            // Optional service was not built; continue with the next stage.
+            when (stage) {
+                STAGE_INFO -> requestServiceAdd(gen, STAGE_BATTERY)
+                STAGE_BATTERY -> finishServiceSetup(gen)
+                else -> failServiceAdd(gen, "Не удалось собрать BLE HID-сервис")
+            }
             return
         }
-        serviceWatchdog?.let { mainHandler?.removeCallbacks(it) }
-        serviceWatchdog = null
-        starting = false
-        servicesAdded = true
-        diagAdd("ble: HID service added")
-        startAdvertising()
+        val uuid = service.uuid
+        addStage = stage
+        pendingServiceUuid = uuid
+        resetServiceWatchdog(gen)
+        val accepted = try {
+            server.addService(service)
+        } catch (e: Throwable) {
+            diagAdd("ble: addService ${shortUuid(uuid)} threw ${e.javaClass.simpleName}")
+            false
+        }
+        diagAdd("ble: addService ${shortUuid(uuid)} requested=$accepted")
+        if (!accepted) {
+            // The stack will not call onServiceAdded; process the failure ourselves.
+            handleServiceAddResult(gen, stage, uuid, BluetoothGatt.GATT_FAILURE)
+        }
     }
 
-    private fun scheduleServiceWatchdog() {
+    private fun handleServiceAdded(gen: Int, status: Int, service: BluetoothGattService) {
+        if (!wanted || gattServer == null) return
+        val pending = pendingServiceUuid
+        if (pending == null || pending != service.uuid) {
+            diagAdd("ble: unexpected onServiceAdded ${shortUuid(service.uuid)} status=$status")
+            return
+        }
+        handleServiceAddResult(gen, addStage, service.uuid, status)
+    }
+
+    private fun handleServiceAddResult(gen: Int, stage: Int, uuid: UUID, status: Int) {
+        if (gen != serverGeneration) return
+        if (stage != addStage || pendingServiceUuid != uuid) return
+        pendingServiceUuid = null
+        val ok = status == BluetoothGatt.GATT_SUCCESS
+        diagAdd("ble: service ${shortUuid(uuid)} added status=$status")
+        when (stage) {
+            STAGE_HID -> {
+                if (!ok) {
+                    failServiceAdd(gen, "Не удалось добавить BLE HID-сервис на этом телефоне")
+                    return
+                }
+                requestServiceAdd(gen, STAGE_INFO)
+            }
+
+            STAGE_INFO -> requestServiceAdd(gen, STAGE_BATTERY)
+            STAGE_BATTERY -> finishServiceSetup(gen)
+        }
+    }
+
+    private fun finishServiceSetup(gen: Int) {
+        if (gen != serverGeneration) return
+        serviceWatchdog?.let { mainHandler?.removeCallbacks(it) }
+        serviceWatchdog = null
+        pendingServiceUuid = null
+        addStage = STAGE_DONE
+        starting = false
+        servicesAdded = true
+        diagAdd("ble: services ready")
+        if (wanted) startAdvertising()
+    }
+
+    private fun resetServiceWatchdog(gen: Int) {
         serviceWatchdog?.let { mainHandler?.removeCallbacks(it) }
         val runnable = Runnable {
-            if (starting && !servicesAdded && wanted) {
-                diagAdd("ble: service add timed out")
+            if (gen == serverGeneration && wanted && starting) {
+                val stageName = when (addStage) {
+                    STAGE_HID -> "HID"
+                    STAGE_INFO -> "Device Info"
+                    STAGE_BATTERY -> "Battery"
+                    else -> "?"
+                }
+                diagAdd("ble: service add timed out at $stageName")
+                addStage = STAGE_IDLE
+                pendingServiceUuid = null
                 starting = false
                 teardownServer()
                 fail("BLE-сервис не ответил при запуске")
@@ -561,6 +674,17 @@ internal object BleHid {
         }
         serviceWatchdog = runnable
         mainHandler?.postDelayed(runnable, SERVICE_ADD_TIMEOUT_MS)
+    }
+
+    private fun failServiceAdd(gen: Int, message: String) {
+        if (gen != serverGeneration) return
+        serviceWatchdog?.let { mainHandler?.removeCallbacks(it) }
+        serviceWatchdog = null
+        addStage = STAGE_IDLE
+        pendingServiceUuid = null
+        starting = false
+        teardownServer()
+        fail(message)
     }
 
     @SuppressLint("MissingPermission")
@@ -590,6 +714,7 @@ internal object BleHid {
             return
         }
         advertiser = adv
+        renameForAdvertising()
         try {
             adv.stopAdvertising(advertiseCallback)
         } catch (_: Throwable) {
@@ -597,17 +722,26 @@ internal object BleHid {
         }
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
             .setConnectable(true)
             .setTimeout(0)
             .build()
+        // Put the device name and all service UUIDs into the main advertising
+        // packet (25 bytes total): Windows matches HOGP devices from it directly
+        // without waiting for a scan response.
         val data = AdvertiseData.Builder()
+            .setIncludeDeviceName(true)
+            .setIncludeTxPowerLevel(false)
+            .addServiceUuid(ParcelUuid(HID_SERVICE_UUID))
+            .addServiceUuid(ParcelUuid(DEVICE_INFO_SERVICE_UUID))
+            .addServiceUuid(ParcelUuid(BATTERY_SERVICE_UUID))
+            .build()
+        val scanResponse = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
             .setIncludeTxPowerLevel(false)
             .addServiceUuid(ParcelUuid(HID_SERVICE_UUID))
-            .build()
-        val scanResponse = AdvertiseData.Builder()
-            .setIncludeDeviceName(true)
+            .addServiceUuid(ParcelUuid(DEVICE_INFO_SERVICE_UUID))
+            .addServiceUuid(ParcelUuid(BATTERY_SERVICE_UUID))
             .build()
         val accepted = try {
             adv.startAdvertising(settings, data, scanResponse, advertiseCallback)
@@ -626,7 +760,7 @@ internal object BleHid {
     }
 
     private fun handleAdvertiseFailure(errorCode: Int) {
-        if (!wanted) return
+        if (!wanted || connectedDevice != null) return
         advRejectedCode = errorCode
         if (advAttempt < ADV_RETRY_DELAYS_MS.size) {
             val delay = ADV_RETRY_DELAYS_MS[advAttempt]
@@ -667,17 +801,17 @@ internal object BleHid {
         advertising = false
         connectedDevice = device
         protocolMode = PROTOCOL_REPORT
-        notifyEnabled = false
+        reportNotifyEnabled = false
+        reportCccdValue = byteArrayOf(0x00, 0x00)
+        batteryCccdValue = byteArrayOf(0x00, 0x00)
         pressedButtons = 0
         clickGeneration += 1
         currentReport = ByteArray(4)
-        currentBootReport = ByteArray(3)
-        reportChar?.value = currentReport
-        bootChar?.value = currentBootReport
+        reportChar?.value = currentReport.copyOf()
         reportCccd?.value = byteArrayOf(0x00, 0x00)
-        bootCccd?.value = byteArrayOf(0x00, 0x00)
+        batteryCccd?.value = byteArrayOf(0x00, 0x00)
         protocolChar?.value = byteArrayOf(PROTOCOL_REPORT)
-        diagAdd("ble: host connected")
+        diagAdd("ble: host connected (bond=${bondStateName(safeBondState(device))})")
         state = state.copy(
             registered = true,
             connectionState = BluetoothGatt.STATE_CONNECTED,
@@ -697,13 +831,13 @@ internal object BleHid {
         pressedButtons = 0
         clickGeneration += 1
         protocolMode = PROTOCOL_REPORT
-        notifyEnabled = false
+        reportNotifyEnabled = false
+        reportCccdValue = byteArrayOf(0x00, 0x00)
+        batteryCccdValue = byteArrayOf(0x00, 0x00)
         currentReport = ByteArray(4)
-        currentBootReport = ByteArray(3)
-        reportChar?.value = currentReport
-        bootChar?.value = currentBootReport
+        reportChar?.value = currentReport.copyOf()
         reportCccd?.value = byteArrayOf(0x00, 0x00)
-        bootCccd?.value = byteArrayOf(0x00, 0x00)
+        batteryCccd?.value = byteArrayOf(0x00, 0x00)
         diagAdd("ble: host disconnected")
         state = state.copy(
             connectionState = BluetoothGatt.STATE_DISCONNECTED,
@@ -730,6 +864,74 @@ internal object BleHid {
         mainHandler?.postDelayed(runnable, RE_ADVERTISE_DELAY_MS)
     }
 
+    private fun handleCharacteristicRead(
+        device: BluetoothDevice,
+        requestId: Int,
+        offset: Int,
+        characteristic: BluetoothGattCharacteristic
+    ) {
+        val uuid = characteristic.uuid
+        val value = valueForCharacteristic(characteristic)
+        if (uuid == REPORT_MAP_UUID) {
+            diagAdd("ble: read report map offset=$offset size=${value.size}")
+        } else if (uuid == HID_INFO_UUID || uuid == PNP_ID_UUID) {
+            diagAdd("ble: read ${shortUuid(uuid)} offset=$offset")
+        }
+        respondSliced(device, requestId, offset, value)
+    }
+
+    private fun valueForCharacteristic(characteristic: BluetoothGattCharacteristic): ByteArray =
+        when (characteristic.uuid) {
+            HID_INFO_UUID -> HID_INFO_VALUE
+            REPORT_MAP_UUID -> REPORT_MAP_VALUE
+            PROTOCOL_MODE_UUID -> byteArrayOf(protocolMode)
+            REPORT_UUID -> currentReport
+            CONTROL_POINT_UUID -> ByteArray(1)
+            MANUFACTURER_NAME_UUID -> MANUFACTURER_NAME.toByteArray(Charsets.UTF_8)
+            MODEL_NUMBER_UUID -> MODEL_NUMBER.toByteArray(Charsets.UTF_8)
+            SERIAL_NUMBER_UUID -> SERIAL_NUMBER.toByteArray(Charsets.UTF_8)
+            PNP_ID_UUID -> PNP_ID_VALUE
+            BATTERY_LEVEL_UUID -> byteArrayOf(readBatteryLevel())
+            else -> characteristic.value ?: ByteArray(0)
+        }
+
+    private fun handleDescriptorRead(
+        device: BluetoothDevice,
+        requestId: Int,
+        offset: Int,
+        descriptor: BluetoothGattDescriptor
+    ) {
+        val value = when {
+            descriptor.uuid == REPORT_REFERENCE_UUID -> REPORT_REFERENCE_VALUE
+            descriptor.uuid == CCCD_UUID && isReportCccd(descriptor) -> reportCccdValue
+            descriptor.uuid == CCCD_UUID && isBatteryCccd(descriptor) -> batteryCccdValue
+            else -> descriptor.value ?: ByteArray(0)
+        }
+        respondSliced(device, requestId, offset, value)
+    }
+
+    private fun respondSliced(
+        device: BluetoothDevice,
+        requestId: Int,
+        offset: Int,
+        value: ByteArray
+    ) {
+        if (offset < 0 || offset > value.size) {
+            sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, ByteArray(0))
+            return
+        }
+        // The stack sends the passed array as-is (the offset is not applied for
+        // Read Blob responses), so slice the remaining bytes ourselves.
+        val payload = value.copyOfRange(offset, value.size)
+        sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, payload)
+    }
+
+    private fun isReportCccd(descriptor: BluetoothGattDescriptor): Boolean =
+        descriptor === reportCccd || descriptor.characteristic?.uuid == REPORT_UUID
+
+    private fun isBatteryCccd(descriptor: BluetoothGattDescriptor): Boolean =
+        descriptor === batteryCccd || descriptor.characteristic?.uuid == BATTERY_LEVEL_UUID
+
     private fun handleCharacteristicWrite(
         device: BluetoothDevice,
         requestId: Int,
@@ -741,14 +943,23 @@ internal object BleHid {
         when (characteristic.uuid) {
             PROTOCOL_MODE_UUID -> {
                 if (value.isNotEmpty()) {
-                    protocolMode = if (value[0] == PROTOCOL_BOOT) PROTOCOL_BOOT else PROTOCOL_REPORT
+                    protocolMode = if (value[0].toInt() == PROTOCOL_BOOT.toInt()) {
+                        PROTOCOL_BOOT
+                    } else {
+                        PROTOCOL_REPORT
+                    }
                     protocolChar?.value = byteArrayOf(protocolMode)
                     diagAdd("ble: protocol mode ${if (protocolMode == PROTOCOL_BOOT) "boot" else "report"}")
                 }
             }
 
             CONTROL_POINT_UUID -> {
-                // 0 = suspend, 1 = exit suspend; nothing to do for a stateless mouse.
+                val suspend = value.isNotEmpty() && value[0].toInt() == 0
+                diagAdd("ble: control point ${if (suspend) "suspend" else "exit suspend"}")
+            }
+
+            REPORT_UUID -> {
+                // Input reports are read/notified only; accept writes silently.
             }
 
             else -> status = BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
@@ -768,17 +979,67 @@ internal object BleHid {
         var status = BluetoothGatt.GATT_SUCCESS
         if (descriptor.uuid == CCCD_UUID) {
             val enabled = value.size >= 2 && (value[0].toInt() and 0x01) != 0
-            notifyEnabled = enabled
             val stored = if (enabled) byteArrayOf(0x01, 0x00) else byteArrayOf(0x00, 0x00)
-            reportCccd?.value = stored
-            bootCccd?.value = stored
-            diagAdd("ble: notifications ${if (enabled) "enabled" else "disabled"}")
+            when {
+                isReportCccd(descriptor) -> {
+                    reportNotifyEnabled = enabled
+                    reportCccdValue = stored
+                    reportCccd?.value = stored
+                    diagAdd("ble: report notifications ${if (enabled) "enabled" else "disabled"}")
+                }
+
+                isBatteryCccd(descriptor) -> {
+                    batteryCccdValue = stored
+                    batteryCccd?.value = stored
+                    diagAdd("ble: battery notifications ${if (enabled) "enabled" else "disabled"}")
+                }
+
+                else -> {
+                    descriptor.value = stored
+                    diagAdd("ble: notifications ${if (enabled) "enabled" else "disabled"}")
+                }
+            }
         } else {
             status = BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
         }
         if (responseNeeded) {
             sendResponse(device, requestId, status, 0, ByteArray(0))
         }
+    }
+
+    private fun handlePairingRequest(intent: Intent) {
+        val device = IntentCompat.getParcelableExtra(
+            intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java
+        ) ?: return
+        val variant = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_VARIANT, -1)
+        // Confirming a pairing request programmatically requires the signature-level
+        // BLUETOOTH_PRIVILEGED permission, so a regular app must leave the system
+        // pairing dialog in charge. Just log the event for diagnostics.
+        diagAdd("ble: pairing request variant=$variant (system dialog)")
+    }
+
+    private fun handleBondStateChanged(intent: Intent) {
+        val device = IntentCompat.getParcelableExtra(
+            intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java
+        ) ?: return
+        val current = connectedDevice ?: return
+        if (current.address != device.address) return
+        val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
+        diagAdd("ble: bond ${bondStateName(state)}")
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun safeBondState(device: BluetoothDevice): Int = try {
+        device.bondState
+    } catch (_: Throwable) {
+        BluetoothDevice.BOND_NONE
+    }
+
+    private fun bondStateName(state: Int): String = when (state) {
+        BluetoothDevice.BOND_BONDED -> "bonded"
+        BluetoothDevice.BOND_BONDING -> "bonding"
+        BluetoothDevice.BOND_NONE -> "none"
+        else -> "state=$state"
     }
 
     @SuppressLint("MissingPermission")
@@ -798,6 +1059,7 @@ internal object BleHid {
 
     @SuppressLint("MissingPermission")
     private fun teardownServer() {
+        serverGeneration += 1
         serviceWatchdog?.let { mainHandler?.removeCallbacks(it) }
         serviceWatchdog = null
         advRetryRunnable?.let { mainHandler?.removeCallbacks(it) }
@@ -807,6 +1069,8 @@ internal object BleHid {
         advRetryPending = false
         starting = false
         servicesAdded = false
+        addStage = STAGE_IDLE
+        pendingServiceUuid = null
         advertising = false
         try {
             advertiser?.stopAdvertising(advertiseCallback)
@@ -830,13 +1094,15 @@ internal object BleHid {
         }
         hidService = null
         devInfoService = null
+        batteryService = null
         reportChar = null
-        bootChar = null
         protocolChar = null
         reportCccd = null
-        bootCccd = null
+        batteryCccd = null
         connectedDevice = null
-        notifyEnabled = false
+        reportNotifyEnabled = false
+        reportCccdValue = byteArrayOf(0x00, 0x00)
+        batteryCccdValue = byteArrayOf(0x00, 0x00)
         protocolMode = PROTOCOL_REPORT
         pressedButtons = 0
         clickGeneration += 1
@@ -1046,7 +1312,6 @@ internal object BleHid {
         }
     }
 
-    @Suppress("DEPRECATION")
     @SuppressLint("MissingPermission")
     private fun notifyChar(characteristic: BluetoothGattCharacteristic?, value: ByteArray): Boolean {
         val server = gattServer ?: return false
@@ -1072,22 +1337,27 @@ internal object BleHid {
         val dyByte = dy.coerceIn(-127, 127).toByte()
         val wheelByte = wheel.coerceIn(-127, 127).toByte()
         val report = byteArrayOf(buttonByte, dxByte, dyByte, wheelByte)
-        val bootReport = byteArrayOf(buttonByte, dxByte, dyByte)
         currentReport = report
-        currentBootReport = bootReport
-        reportChar?.value = report
-        bootChar?.value = bootReport
-        if (!notifyEnabled) return false
-        return if (protocolMode == PROTOCOL_BOOT) {
-            notifyChar(bootChar, bootReport) || notifyChar(reportChar, report)
-        } else {
-            notifyChar(reportChar, report) || notifyChar(bootChar, bootReport)
-        }
+        reportChar?.value = report.copyOf()
+        if (!reportNotifyEnabled) return false
+        return notifyChar(reportChar, report)
     }
 
     // ---------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------
+
+    private fun readBatteryLevel(): Byte {
+        val ctx = appContext ?: return 100
+        val bm = ctx.getSystemService(BatteryManager::class.java) ?: return 100
+        val capacity = try {
+            bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        } catch (_: Throwable) {
+            -1
+        }
+        val level = if (capacity in 0..100) capacity else 100
+        return level.toByte()
+    }
 
     @SuppressLint("MissingPermission")
     private fun safeName(device: BluetoothDevice?): String {
@@ -1126,8 +1396,17 @@ internal object BleHid {
     private fun hasBlePermissions(context: Context): Boolean =
         hasConnectPermission(context) && hasAdvertisePermission(context)
 
+    private fun shortUuid(uuid: UUID): String {
+        val s = uuid.toString().uppercase(Locale.ROOT)
+        return if (s.startsWith("0000") && s.endsWith("-0000-1000-8000-00805F9B34FB")) {
+            s.substring(4, 8)
+        } else {
+            s
+        }
+    }
+
     private fun diagAdd(line: String) {
-        val lines = (diagnostics.lines() + line).filter { it.isNotBlank() }.takeLast(18)
+        val lines = (diagnostics.lines() + line).filter { it.isNotBlank() }.takeLast(30)
         diagnostics = lines.joinToString("\n")
     }
 

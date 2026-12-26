@@ -27,18 +27,23 @@ import java.util.concurrent.Executor
 /**
  * Classic Bluetooth HID Device transport (BluetoothHidDevice profile).
  *
- * Registers the phone as a boot-compatible 3-button mouse with wheel. If the
- * first registration attempt fails (some stacks need Bluetooth to settle or
- * reject a particular SDP variant), several variants are retried automatically
- * before the transport reports itself as unavailable.
+ * Registers the phone as a boot-compatible 3-button mouse with wheel. Every
+ * registration attempt gets its own generation token and its own profile
+ * callback, so late/stale callbacks from an abandoned attempt can never reset
+ * or disturb the current one. Each attempt also has a timeout for the profile
+ * proxy connection and for the registerApp() callback.
  */
 internal object ClassicHid {
     private const val APP_NAME = "an mouse"
     private const val APP_DESCRIPTION = "Bluetooth touchpad"
     private const val APP_PROVIDER = "an mouse"
     private const val DISCONNECT_TIMEOUT_MS = 2500L
-    private const val REGISTER_TIMEOUT_MS = 3000L
+    private const val PROXY_TIMEOUT_MS = 2500L
+    private const val REGISTER_TIMEOUT_MS = 4000L
+    private const val CONNECT_TIMEOUT_MS = 12000L
     private const val CLICK_HOLD_MS = 60L
+    private const val AUTO_ATTEMPTS = 2
+    private const val MAX_ABNORMAL_UNREGISTERS = 3
 
     private data class RegistrationVariant(
         val label: String,
@@ -49,8 +54,8 @@ internal object ClassicHid {
 
     private val VARIANTS = listOf(
         RegistrationVariant("mouse/3btn", BluetoothHidDevice.SUBCLASS1_MOUSE, MouseReport.DESCRIPTOR_3_BUTTON, false),
+        RegistrationVariant("combo/3btn/qos", BluetoothHidDevice.SUBCLASS1_COMBO, MouseReport.DESCRIPTOR_3_BUTTON, true),
         RegistrationVariant("mouse/3btn/qos", BluetoothHidDevice.SUBCLASS1_MOUSE, MouseReport.DESCRIPTOR_3_BUTTON, true),
-        RegistrationVariant("mouse/5btn", BluetoothHidDevice.SUBCLASS1_MOUSE, MouseReport.DESCRIPTOR_5_BUTTON, false),
         RegistrationVariant("generic/3btn", BluetoothHidDevice.SUBCLASS1_NONE, MouseReport.DESCRIPTOR_3_BUTTON, false)
     )
     private val RETRY_DELAYS_MS = longArrayOf(500L, 1100L, 2000L)
@@ -74,7 +79,10 @@ internal object ClassicHid {
     private var hidDevice: BluetoothHidDevice? = null
     private var registering = false
     private var wanted = false
-    private var closing = false
+    private var autoMode = false
+
+    /** Incremented on every new attempt, failure, stop or retry; stale callbacks are ignored. */
+    private var generation = 0
 
     private var connectedDevice: BluetoothDevice? = null
     private var connectingDevice: BluetoothDevice? = null
@@ -89,9 +97,11 @@ internal object ClassicHid {
     private var registeredVariant: String? = null
     private var lastFailure: String = ""
     private var lastFailureKind: Int = KIND_UNKNOWN
+    private var abnormalUnregisters = 0
 
     private var retryRunnable: Runnable? = null
-    private var watchdogRunnable: Runnable? = null
+    private var attemptWatchdogRunnable: Runnable? = null
+    private var connectWatchdogRunnable: Runnable? = null
 
     private val disconnectWatchdog = Runnable {
         if (state.connectionState != BluetoothHidDevice.STATE_DISCONNECTING) return@Runnable
@@ -122,122 +132,46 @@ internal object ClassicHid {
         }
     }
 
-    private val serviceListener = object : BluetoothProfile.ServiceListener {
+    /**
+     * Each getProfileProxy() call gets a listener bound to the attempt's
+     * generation. A late onServiceConnected() from an older attempt closes its
+     * proxy instead of being mistaken for the current attempt's proxy.
+     */
+    private fun createServiceListener(gen: Int) = object : BluetoothProfile.ServiceListener {
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
-            mainHandler?.post {
-                if (profile != BluetoothProfile.HID_DEVICE) return@post
-                if (!wanted || closing) {
-                    closeProxy(proxy)
-                    registering = false
-                    return@post
-                }
-                if (!safeIsEnabled()) {
-                    closeProxy(proxy)
-                    registering = false
-                    return@post
-                }
-                val hid = proxy as? BluetoothHidDevice
-                if (hid == null) {
-                    closeProxy(proxy)
-                    onAttemptFailed("proxy is not BluetoothHidDevice", KIND_UNAVAILABLE)
-                    return@post
-                }
-                hidDevice = hid
-                val variant = VARIANTS[(attemptIndex - 1).coerceIn(0, VARIANTS.size - 1)]
-                val sdp = BluetoothHidDeviceAppSdpSettings(
-                    APP_NAME,
-                    APP_DESCRIPTION,
-                    APP_PROVIDER,
-                    variant.subclass,
-                    variant.descriptor
-                )
-                val qos = if (variant.useQos) {
-                    try {
-                        BluetoothHidDeviceAppQosSettings(
-                            BluetoothHidDeviceAppQosSettings.SERVICE_BEST_EFFORT,
-                            800,
-                            9,
-                            0,
-                            11250,
-                            BluetoothHidDeviceAppQosSettings.MAX
-                        )
-                    } catch (_: Throwable) {
-                        null
-                    }
-                } else {
-                    null
-                }
-                var failure: String? = null
-                var kind = KIND_FAILED
-                val started = try {
-                    hid.registerApp(
-                        sdp,
-                        qos,
-                        qos,
-                        mainExecutor ?: ContextCompat.getMainExecutor(requireContext()),
-                        hidCallback
-                    )
-                } catch (e: SecurityException) {
-                    failure = e.message ?: "SecurityException"
-                    kind = KIND_PERMISSION
-                    false
-                } catch (e: Throwable) {
-                    failure = e.javaClass.simpleName + ": " + (e.message ?: "")
-                    false
-                }
-                if (!started) {
-                    diagAdd("classic: registerApp=false (${variant.label})${failure?.let { " — $it" } ?: ""}")
-                    onAttemptFailed(failure ?: "registerApp=false", kind)
-                } else {
-                    diagAdd("classic: registerApp=true (${variant.label}), waiting for callback")
-                    scheduleWatchdog()
-                }
-            }
+            mainHandler?.post { handleServiceConnected(gen, profile, proxy) }
         }
 
         override fun onServiceDisconnected(profile: Int) {
-            mainHandler?.post {
-                if (profile != BluetoothProfile.HID_DEVICE) return@post
-                hidDevice = null
-                registering = false
-                clearConnection()
-                bootProtocol = false
-                val attemptAlive = pendingBondDevice != null || pendingConnectDevice != null
-                state = state.copy(
-                    registered = false,
-                    connectionState = BluetoothHidDevice.STATE_DISCONNECTED,
-                    deviceName = null,
-                    deviceAddress = null,
-                    pendingName = if (attemptAlive) state.pendingName else null,
-                    pendingAddress = if (attemptAlive) state.pendingAddress else null
-                )
-                diagAdd("classic: profile service disconnected")
-                if (wanted && safeIsEnabled() && hasConnectPermission(requireContext())) {
-                    scheduleRetry("profile service disconnected", 800L)
-                }
-            }
+            mainHandler?.post { handleServiceDisconnected(gen, profile) }
         }
     }
 
-    private val hidCallback = object : BluetoothHidDevice.Callback() {
+    /**
+     * Each registerApp() call gets its own callback bound to the attempt's
+     * generation. onAppStatusChanged(false) emitted by unregisterApp() during
+     * cleanup lands on an old callback and is ignored.
+     */
+    private fun createHidCallback(gen: Int) = object : BluetoothHidDevice.Callback() {
         override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, plugged: Boolean) {
-            mainHandler?.post { handleAppStatusChanged(plugged, pluggedDevice) }
+            mainHandler?.post { handleAppStatusChanged(gen, plugged, pluggedDevice) }
         }
 
         override fun onConnectionStateChanged(device: BluetoothDevice, newState: Int) {
-            mainHandler?.post { handleConnectionStateChanged(device, newState) }
+            mainHandler?.post { handleConnectionStateChanged(gen, device, newState) }
         }
 
         @SuppressLint("MissingPermission")
         override fun onVirtualCableUnplug(device: BluetoothDevice) {
             mainHandler?.post {
+                if (gen != generation) return@post
                 val disconnected = try {
                     hidDevice?.disconnect(device) == true
                 } catch (_: Throwable) {
                     false
                 }
                 if (!disconnected) {
-                    handleConnectionStateChanged(device, BluetoothHidDevice.STATE_DISCONNECTED)
+                    handleConnectionStateChanged(gen, device, BluetoothHidDevice.STATE_DISCONNECTED)
                 }
             }
         }
@@ -245,6 +179,7 @@ internal object ClassicHid {
         @SuppressLint("MissingPermission")
         override fun onGetReport(device: BluetoothDevice, type: Byte, id: Byte, bufferSize: Int) {
             mainHandler?.post {
+                if (gen != generation) return@post
                 try {
                     if (type == BluetoothHidDevice.REPORT_TYPE_INPUT) {
                         val report = ByteArray(if (bufferSize in 1..8) bufferSize else 4)
@@ -261,6 +196,7 @@ internal object ClassicHid {
         @SuppressLint("MissingPermission")
         override fun onSetReport(device: BluetoothDevice, type: Byte, id: Byte, data: ByteArray) {
             mainHandler?.post {
+                if (gen != generation) return@post
                 try {
                     hidDevice?.reportError(device, BluetoothHidDevice.ERROR_RSP_UNSUPPORTED_REQ)
                 } catch (_: Throwable) {
@@ -271,7 +207,7 @@ internal object ClassicHid {
 
         override fun onSetProtocol(device: BluetoothDevice, protocol: Byte) {
             mainHandler?.post {
-                if (isCurrentTarget(device)) {
+                if (gen == generation && isCurrentTarget(device)) {
                     bootProtocol = protocol == BluetoothHidDevice.PROTOCOL_BOOT_MODE
                 }
             }
@@ -309,6 +245,18 @@ internal object ClassicHid {
         )
     }
 
+    /**
+     * In AUTO mode only the first few variants are tried so the facade can
+     * fall back to BLE quickly; explicit classic mode tries all variants.
+     */
+    fun setAutoMode(enabled: Boolean) {
+        autoMode = enabled
+        if (attemptIndex > effectiveLimit()) attemptIndex = effectiveLimit()
+    }
+
+    private fun effectiveLimit(): Int =
+        if (autoMode) AUTO_ATTEMPTS.coerceAtMost(VARIANTS.size) else VARIANTS.size
+
     /** Starts (or keeps) the HID registration while this transport is selected. */
     fun start() {
         if (!initialized) return
@@ -322,10 +270,11 @@ internal object ClassicHid {
         if (attemptIndex == 0 && !state.registered) {
             lastFailure = ""
             lastFailureKind = KIND_UNKNOWN
+            abnormalUnregisters = 0
         }
         // After all variants failed, keep the error until the user taps Retry
         // (retryRegistration) or re-selects the transport.
-        if (attemptIndex >= VARIANTS.size && state.error != null) return
+        if (attemptIndex >= effectiveLimit() && state.error != null) return
         registerNext()
     }
 
@@ -333,6 +282,7 @@ internal object ClassicHid {
     @SuppressLint("MissingPermission")
     fun stop() {
         wanted = false
+        generation += 1
         cancelTimers()
         pendingConnectDevice = null
         pendingBondDevice = null
@@ -345,14 +295,12 @@ internal object ClassicHid {
             }
         }
         registering = false
-        closing = true
-        runCatching { hidDevice?.unregisterApp() }
-        hidDevice = null
-        closing = false
+        closeCurrentProxy()
         clearConnection()
         bootProtocol = false
         attemptIndex = 0
         registeredVariant = null
+        abnormalUnregisters = 0
         state = state.copy(
             registered = false,
             connectionState = BluetoothHidDevice.STATE_DISCONNECTED,
@@ -372,7 +320,7 @@ internal object ClassicHid {
             state = state.copy(bluetoothEnabled = enabled)
         }
         if (wanted && enabled && hasConnectPermission(requireContext())) {
-            if (attemptIndex >= VARIANTS.size && state.error != null) return
+            if (attemptIndex >= effectiveLimit() && state.error != null) return
             registerNext()
         }
     }
@@ -382,22 +330,29 @@ internal object ClassicHid {
     fun retryRegistration() {
         if (!initialized || !wanted) return
         if (!safeIsEnabled() || !hasConnectPermission(requireContext())) return
+        generation += 1
         cancelTimers()
-        closing = true
-        runCatching { hidDevice?.unregisterApp() }
-        hidDevice = null
-        closing = false
+        closeCurrentProxy()
         registering = false
         attemptIndex = 0
         lastFailure = ""
         lastFailureKind = KIND_UNKNOWN
-        state = state.copy(error = null, pendingName = null, pendingAddress = null)
+        abnormalUnregisters = 0
+        state = state.copy(
+            registered = false,
+            connectionState = BluetoothHidDevice.STATE_DISCONNECTED,
+            deviceName = null,
+            deviceAddress = null,
+            error = null,
+            pendingName = null,
+            pendingAddress = null
+        )
         registerNext()
     }
 
     private fun registerNext() {
         if (!initialized || !wanted) return
-        if (state.registered || registering || hidDevice != null) return
+        if (state.registered || registering) return
         val ctx = appContext ?: return
         val btAdapter = adapter ?: return
         if (!safeIsEnabled()) {
@@ -409,42 +364,194 @@ internal object ClassicHid {
         ) {
             return
         }
-        if (attemptIndex >= VARIANTS.size) {
+        if (hidDevice != null) closeCurrentProxy()
+        val limit = effectiveLimit()
+        if (attemptIndex >= limit) {
             failAll()
             return
         }
         val variant = VARIANTS[attemptIndex]
         attemptIndex += 1
         registering = true
-        diagAdd("classic: attempt ${attemptIndex}/${VARIANTS.size} (${variant.label})")
+        generation += 1
+        val gen = generation
+        retryRunnable?.let { mainHandler?.removeCallbacks(it) }
+        retryRunnable = null
+        diagAdd("classic: attempt $attemptIndex/$limit (${variant.label})")
+        scheduleProxyWatchdog(gen)
         val requested = try {
-            btAdapter.getProfileProxy(ctx, serviceListener, BluetoothProfile.HID_DEVICE)
+            btAdapter.getProfileProxy(ctx, createServiceListener(gen), BluetoothProfile.HID_DEVICE)
         } catch (e: Throwable) {
             diagAdd("classic: getProfileProxy threw ${e.javaClass.simpleName}")
             false
         }
         if (!requested) {
             diagAdd("classic: getProfileProxy=false")
-            onAttemptFailed("getProfileProxy=false", KIND_UNAVAILABLE)
+            handleAttemptFailure(gen, "getProfileProxy=false", KIND_UNAVAILABLE)
         }
     }
 
-    private fun scheduleWatchdog() {
-        watchdogRunnable?.let { mainHandler?.removeCallbacks(it) }
+    @SuppressLint("MissingPermission")
+    private fun handleServiceConnected(gen: Int, profile: Int, proxy: BluetoothProfile) {
+        if (profile != BluetoothProfile.HID_DEVICE) {
+            closeProxy(proxy)
+            return
+        }
+        if (gen != generation || !wanted || !registering) {
+            closeProxy(proxy)
+            diagAdd("classic: stale proxy closed")
+            return
+        }
+        if (!safeIsEnabled()) {
+            closeProxy(proxy)
+            handleAttemptFailure(gen, "Bluetooth disabled", KIND_FAILED)
+            return
+        }
+        val hid = proxy as? BluetoothHidDevice
+        if (hid == null) {
+            closeProxy(proxy)
+            handleAttemptFailure(gen, "proxy is not BluetoothHidDevice", KIND_UNAVAILABLE)
+            return
+        }
+        hidDevice = hid
+        diagAdd("classic: profile connected")
+        val variant = VARIANTS[(attemptIndex - 1).coerceIn(0, VARIANTS.size - 1)]
+        val sdp = BluetoothHidDeviceAppSdpSettings(
+            APP_NAME,
+            APP_DESCRIPTION,
+            APP_PROVIDER,
+            variant.subclass,
+            variant.descriptor
+        )
+        val qos = if (variant.useQos) {
+            try {
+                BluetoothHidDeviceAppQosSettings(
+                    BluetoothHidDeviceAppQosSettings.SERVICE_BEST_EFFORT,
+                    800,
+                    9,
+                    0,
+                    11250,
+                    BluetoothHidDeviceAppQosSettings.MAX
+                )
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            null
+        }
+        var failure: String? = null
+        var kind = KIND_FAILED
+        val started = try {
+            hid.registerApp(
+                sdp,
+                qos,
+                qos,
+                mainExecutor ?: ContextCompat.getMainExecutor(requireContext()),
+                createHidCallback(gen)
+            )
+        } catch (e: SecurityException) {
+            failure = e.message ?: "SecurityException"
+            kind = KIND_PERMISSION
+            false
+        } catch (e: Throwable) {
+            failure = e.javaClass.simpleName + ": " + (e.message ?: "")
+            false
+        }
+        if (!started) {
+            diagAdd("classic: registerApp=false (${variant.label})${failure?.let { " — $it" } ?: ""}")
+            handleAttemptFailure(gen, failure ?: "registerApp=false", kind)
+        } else {
+            diagAdd("classic: registerApp=true (${variant.label}), waiting for callback")
+            scheduleRegisterWatchdog(gen)
+        }
+    }
+
+    private fun handleServiceDisconnected(gen: Int, profile: Int) {
+        if (profile != BluetoothProfile.HID_DEVICE) return
+        if (gen != generation) return
+        hidDevice = null
+        registering = false
+        generation += 1
+        cancelTimers()
+        clearConnection()
+        bootProtocol = false
+        state = state.copy(
+            registered = false,
+            connectionState = BluetoothHidDevice.STATE_DISCONNECTED,
+            deviceName = null,
+            deviceAddress = null,
+            pendingName = null,
+            pendingAddress = null
+        )
+        diagAdd("classic: profile service disconnected")
+        if (wanted && safeIsEnabled() && hasConnectPermission(requireContext())) {
+            attemptIndex = 0
+            scheduleRetry("profile service disconnected", 800L)
+        }
+    }
+
+    private fun scheduleProxyWatchdog(gen: Int) {
+        cancelAttemptWatchdog()
         val runnable = Runnable {
-            if (wanted && registering && !state.registered) {
-                diagAdd("classic: no onAppStatusChanged within ${REGISTER_TIMEOUT_MS} ms")
-                onAttemptFailed("no callback from the Bluetooth stack", KIND_FAILED)
+            if (gen == generation && wanted && registering && hidDevice == null && !state.registered) {
+                diagAdd("classic: no profile proxy within ${PROXY_TIMEOUT_MS} ms")
+                handleAttemptFailure(gen, "HID profile is not available", KIND_UNAVAILABLE)
             }
         }
-        watchdogRunnable = runnable
+        attemptWatchdogRunnable = runnable
+        mainHandler?.postDelayed(runnable, PROXY_TIMEOUT_MS)
+    }
+
+    private fun scheduleRegisterWatchdog(gen: Int) {
+        cancelAttemptWatchdog()
+        val runnable = Runnable {
+            if (gen == generation && wanted && registering && !state.registered) {
+                diagAdd("classic: no onAppStatusChanged within ${REGISTER_TIMEOUT_MS} ms")
+                handleAttemptFailure(gen, "no callback from the Bluetooth stack", KIND_FAILED)
+            }
+        }
+        attemptWatchdogRunnable = runnable
         mainHandler?.postDelayed(runnable, REGISTER_TIMEOUT_MS)
+    }
+
+    private fun cancelAttemptWatchdog() {
+        attemptWatchdogRunnable?.let { mainHandler?.removeCallbacks(it) }
+        attemptWatchdogRunnable = null
+    }
+
+    private fun cancelConnectWatchdog() {
+        connectWatchdogRunnable?.let { mainHandler?.removeCallbacks(it) }
+        connectWatchdogRunnable = null
+    }
+
+    private fun scheduleConnectWatchdog(device: BluetoothDevice) {
+        cancelConnectWatchdog()
+        val gen = generation
+        val address = device.address
+        val name = safeDeviceName(device)
+        val runnable = Runnable {
+            if (gen == generation &&
+                state.connectionState == BluetoothHidDevice.STATE_CONNECTING &&
+                connectingDevice?.address == address
+            ) {
+                diagAdd("classic: connect timed out")
+                connectingDevice = null
+                state = state.copy(
+                    connectionState = BluetoothHidDevice.STATE_DISCONNECTED,
+                    pendingName = null,
+                    pendingAddress = null,
+                    error = "Не удалось подключиться к «$name». Убедитесь, что Bluetooth на ПК включён, и повторите попытку."
+                )
+            }
+        }
+        connectWatchdogRunnable = runnable
+        mainHandler?.postDelayed(runnable, CONNECT_TIMEOUT_MS)
     }
 
     private fun scheduleRetry(reason: String, delayMs: Long) {
         if (!wanted) return
         registering = false
-        if (attemptIndex >= VARIANTS.size) {
+        if (attemptIndex >= effectiveLimit()) {
             failAll()
             return
         }
@@ -458,18 +565,22 @@ internal object ClassicHid {
         mainHandler?.postDelayed(runnable, delayMs)
     }
 
-    private fun onAttemptFailed(reason: String, kind: Int) {
+    private fun handleAttemptFailure(gen: Int, reason: String, kind: Int) {
+        if (gen != generation) return
         lastFailure = reason
         lastFailureKind = kind
         registering = false
-        watchdogRunnable?.let { mainHandler?.removeCallbacks(it) }
-        watchdogRunnable = null
+        cancelAttemptWatchdog()
+        // Invalidate every callback belonging to this attempt before cleanup:
+        // unregisterApp() will emit onAppStatusChanged(false) on the old callback.
+        generation += 1
         closeCurrentProxy()
         if (!wanted) return
-        if (attemptIndex < VARIANTS.size) {
+        if (attemptIndex < effectiveLimit()) {
             // Keep the error hidden while more variants are still being tried.
             state = state.copy(error = null, pendingName = null, pendingAddress = null)
-            scheduleRetry(reason, RETRY_DELAYS_MS[(attemptIndex - 1).coerceIn(0, RETRY_DELAYS_MS.size - 1)])
+            val delay = RETRY_DELAYS_MS[(attemptIndex - 1).coerceIn(0, RETRY_DELAYS_MS.size - 1)]
+            scheduleRetry(reason, delay)
         } else {
             failAll()
         }
@@ -477,13 +588,23 @@ internal object ClassicHid {
 
     private fun failAll() {
         registering = false
+        cancelAttemptWatchdog()
+        cancelConnectWatchdog()
         val message = when (lastFailureKind) {
             KIND_UNAVAILABLE -> "Bluetooth HID недоступен на этом телефоне"
             KIND_PERMISSION -> "Нет разрешения Bluetooth. Разрешите доступ в настройках приложения."
             else -> "Не удалось включить режим HID-мыши на этом телефоне"
         }
         diagAdd("classic: failed — $message ($lastFailure)")
-        state = state.copy(error = message, pendingName = null, pendingAddress = null)
+        state = state.copy(
+            registered = false,
+            connectionState = BluetoothHidDevice.STATE_DISCONNECTED,
+            deviceName = null,
+            deviceAddress = null,
+            pendingName = null,
+            pendingAddress = null,
+            error = message
+        )
         onRegistrationFailed?.invoke()
     }
 
@@ -492,22 +613,20 @@ internal object ClassicHid {
         val hid = hidDevice
         hidDevice = null
         if (hid != null) {
-            closing = true
             try {
                 hid.unregisterApp()
             } catch (_: Throwable) {
                 // Proxy may already be gone.
             }
-            closing = false
-            adapter?.let { closeProxy(hid) }
+            closeProxy(hid)
         }
     }
 
     private fun cancelTimers() {
         retryRunnable?.let { mainHandler?.removeCallbacks(it) }
         retryRunnable = null
-        watchdogRunnable?.let { mainHandler?.removeCallbacks(it) }
-        watchdogRunnable = null
+        cancelAttemptWatchdog()
+        cancelConnectWatchdog()
         mainHandler?.removeCallbacks(disconnectWatchdog)
     }
 
@@ -601,7 +720,19 @@ internal object ClassicHid {
             return
         }
         if (!state.registered || hidDevice == null) {
-            // HID registration may still be finishing (or permissions were just granted).
+            // HID registration may still be finishing, or a previous attempt
+            // series has finished with an error: restart it for this request.
+            if (attemptIndex >= effectiveLimit() && state.error != null) {
+                generation += 1
+                cancelTimers()
+                closeCurrentProxy()
+                registering = false
+                attemptIndex = 0
+                lastFailure = ""
+                lastFailureKind = KIND_UNKNOWN
+                abnormalUnregisters = 0
+                state = state.copy(registered = false, error = null)
+            }
             pendingConnectDevice = device
             state = state.copy(
                 pendingName = safeDeviceName(device),
@@ -632,6 +763,7 @@ internal object ClassicHid {
                     pendingAddress = device.address,
                     error = null
                 )
+                scheduleConnectWatchdog(device)
             }
         } else {
             if (connectingDevice?.address == device.address) connectingDevice = null
@@ -660,6 +792,7 @@ internal object ClassicHid {
             pendingBondDevice = null
         }
         pendingConnectDevice = null
+        cancelConnectWatchdog()
         mainHandler?.removeCallbacks(disconnectWatchdog)
 
         val connected = connectedDevice
@@ -802,30 +935,47 @@ internal object ClassicHid {
     }
 
     @SuppressLint("MissingPermission")
-    private fun handleAppStatusChanged(plugged: Boolean, pluggedDevice: BluetoothDevice?) {
-        registering = false
-        watchdogRunnable?.let { mainHandler?.removeCallbacks(it) }
-        watchdogRunnable = null
+    private fun handleAppStatusChanged(gen: Int, plugged: Boolean, pluggedDevice: BluetoothDevice?) {
+        if (gen != generation) return
         if (!plugged) {
-            if (closing) return
-            diagAdd("classic: app unregistered by stack (plugged=false)")
-            clearConnection()
-            bootProtocol = false
-            state = state.copy(
-                registered = false,
-                connectionState = BluetoothHidDevice.STATE_DISCONNECTED,
-                deviceName = null,
-                deviceAddress = null,
-                pendingName = null,
-                pendingAddress = null
-            )
-            if (wanted) {
+            registering = false
+            cancelAttemptWatchdog()
+            if (!wanted) return
+            if (state.registered) {
+                // The stack dropped our registration while the transport was active.
+                diagAdd("classic: app unregistered by stack")
+                generation += 1
+                clearConnection()
+                bootProtocol = false
+                state = state.copy(
+                    registered = false,
+                    connectionState = BluetoothHidDevice.STATE_DISCONNECTED,
+                    deviceName = null,
+                    deviceAddress = null,
+                    pendingName = null,
+                    pendingAddress = null,
+                    error = null
+                )
                 closeCurrentProxy()
-                attemptIndex = 0
-                scheduleRetry("app unregistered", 900L)
+                abnormalUnregisters += 1
+                if (abnormalUnregisters > MAX_ABNORMAL_UNREGISTERS) {
+                    lastFailure = "app unregistered by stack"
+                    lastFailureKind = KIND_FAILED
+                    failAll()
+                } else {
+                    attemptIndex = 0
+                    scheduleRetry("app unregistered by stack", 900L)
+                }
+            } else {
+                // registerApp() was accepted but the stack rejected the app:
+                // count it as a failed attempt and move on to the next variant.
+                handleAttemptFailure(gen, "app registration rejected by stack", KIND_FAILED)
             }
             return
         }
+        registering = false
+        cancelAttemptWatchdog()
+        abnormalUnregisters = 0
         registeredVariant = VARIANTS[(attemptIndex - 1).coerceIn(0, VARIANTS.size - 1)].label
         diagAdd("classic: registered (${registeredVariant ?: "?"})")
         state = state.copy(registered = true, error = null)
@@ -847,7 +997,8 @@ internal object ClassicHid {
         }
     }
 
-    private fun handleConnectionStateChanged(device: BluetoothDevice, newState: Int) {
+    private fun handleConnectionStateChanged(gen: Int, device: BluetoothDevice, newState: Int) {
+        if (gen != generation) return
         when (newState) {
             BluetoothHidDevice.STATE_CONNECTED -> handleConnected(device)
 
@@ -863,6 +1014,7 @@ internal object ClassicHid {
                     pendingAddress = device.address,
                     error = null
                 )
+                scheduleConnectWatchdog(device)
             }
 
             BluetoothHidDevice.STATE_DISCONNECTING -> {
@@ -882,6 +1034,7 @@ internal object ClassicHid {
 
     private fun handleConnected(device: BluetoothDevice) {
         val name = safeDeviceName(device)
+        cancelConnectWatchdog()
         mainHandler?.removeCallbacks(disconnectWatchdog)
         connectedDevice = device
         connectingDevice = null
@@ -914,6 +1067,7 @@ internal object ClassicHid {
         // Ignore events that belong to some other device.
         if (!isConnectedDevice && !isConnectingDevice && !isPendingTarget) return
 
+        cancelConnectWatchdog()
         mainHandler?.removeCallbacks(disconnectWatchdog)
         if (isConnectingDevice) connectingDevice = null
         if (isConnectedDevice) {
@@ -940,11 +1094,14 @@ internal object ClassicHid {
     }
 
     private fun onBluetoothTurnedOn() {
+        generation += 1
         cancelTimers()
         pendingConnectDevice = null
         pendingBondDevice = null
         clearConnection()
         bootProtocol = false
+        registering = false
+        closeCurrentProxy()
         state = state.copy(
             bluetoothEnabled = true,
             registered = false,
@@ -957,18 +1114,24 @@ internal object ClassicHid {
         )
         if (wanted && hasConnectPermission(requireContext())) {
             attemptIndex = 0
+            lastFailure = ""
+            lastFailureKind = KIND_UNKNOWN
+            abnormalUnregisters = 0
             registerNext()
         }
     }
 
     private fun onBluetoothTurnedOff() {
+        generation += 1
         cancelTimers()
         pendingConnectDevice = null
         pendingBondDevice = null
         clearConnection()
         bootProtocol = false
         registering = false
+        val hid = hidDevice
         hidDevice = null
+        if (hid != null) closeProxy(hid)
         state = state.copy(
             bluetoothEnabled = false,
             registered = false,
@@ -994,6 +1157,7 @@ internal object ClassicHid {
         pendingConnectDevice = null
         pendingBondDevice = null
         connectingDevice = null
+        cancelConnectWatchdog()
         state = state.copy(error = message, pendingName = null, pendingAddress = null)
     }
 
@@ -1031,7 +1195,7 @@ internal object ClassicHid {
     }
 
     private fun diagAdd(line: String) {
-        val lines = (diagnostics.lines() + line).filter { it.isNotBlank() }.takeLast(14)
+        val lines = (diagnostics.lines() + line).filter { it.isNotBlank() }.takeLast(20)
         diagnostics = lines.joinToString("\n")
     }
 

@@ -106,6 +106,7 @@ object HidController {
 
         selectedTransport = normalizeTransport(uiPrefs.getInt(KEY_TRANSPORT, TRANSPORT_AUTO))
         currentTransport = resolveTransport(uiPrefs)
+        ClassicHid.setAutoMode(selectedTransport == TRANSPORT_AUTO)
         noticeText = null
         initialized = true
     }
@@ -146,6 +147,7 @@ object HidController {
         }
         stopActive()
         selectedTransport = normalized
+        ClassicHid.setAutoMode(normalized == TRANSPORT_AUTO)
         noticeText = null
         val p = prefs
         p?.edit()?.putInt(KEY_TRANSPORT, normalized)?.apply()
@@ -214,6 +216,7 @@ object HidController {
         // and transparently switch to the BLE HID (HOGP) transport.
         prefs?.edit()?.putBoolean(KEY_AUTO_BLE, true)?.apply()
         ClassicHid.stop()
+        ClassicHid.setAutoMode(selectedTransport == TRANSPORT_AUTO)
         currentTransport = TRANSPORT_BLE
         noticeText = "Классический HID недоступен на этом телефоне — включён BLE HID."
         BleHid.start()

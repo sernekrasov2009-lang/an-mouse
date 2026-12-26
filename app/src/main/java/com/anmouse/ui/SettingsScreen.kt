@@ -1,5 +1,9 @@
 package com.anmouse.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -72,6 +76,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -276,7 +281,7 @@ private fun Header() {
                 .padding(horizontal = 10.dp, vertical = 5.dp)
         ) {
             Text(
-                text = "v1.1",
+                text = "v1.1.1",
                 color = AnColors.TextMuted,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
@@ -840,17 +845,41 @@ private fun DiagnosticsBlock(
     onToggle: () -> Unit
 ) {
     if (diagnostics.isBlank()) return
+    val context = LocalContext.current
     Spacer(Modifier.height(8.dp))
-    TextButton(
-        onClick = onToggle,
-        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(
-            text = if (expanded) "Скрыть диагностику" else "Диагностика",
-            color = AnColors.TextMuted,
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.SemiBold
-        )
+        TextButton(
+            onClick = onToggle,
+            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+        ) {
+            Text(
+                text = if (expanded) "Скрыть диагностику" else "Диагностика",
+                color = AnColors.TextMuted,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+        if (expanded) {
+            Spacer(Modifier.weight(1f))
+            TextButton(
+                onClick = {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    clipboard?.setPrimaryClip(ClipData.newPlainText("an mouse diagnostics", diagnostics))
+                    Toast.makeText(context, "Диагностика скопирована", Toast.LENGTH_SHORT).show()
+                },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = "Скопировать",
+                    color = AnColors.Accent,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
     }
     if (expanded) {
         Text(

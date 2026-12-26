@@ -304,14 +304,19 @@ private const val SAMPLE_BLE_DIAGNOSTICS =
     "mode: auto (active: ble)\n" +
         "phone: samsung SM-A266B, Android 16 (SDK 36)\n" +
         "— classic —\n" +
-        "classic: attempt 1/4 (mouse/3btn)\n" +
-        "classic: registerApp=false (mouse/3btn)\n" +
-        "classic: attempt 4/4 (generic/3btn)\n" +
-        "classic: failed — Не удалось включить режим HID-мыши на этом телефоне\n" +
+        "classic: attempt 1/2 (mouse/3btn)\n" +
+        "classic: registerApp=true (mouse/3btn), waiting for callback\n" +
+        "classic: no onAppStatusChanged within 4000 ms\n" +
+        "classic: attempt 2/2 (combo/3btn/qos)\n" +
+        "classic: registerApp=false (combo/3btn/qos)\n" +
+        "classic: failed — Не удалось включить режим HID-мыши на этом телефоне (registerApp=false)\n" +
         "— ble —\n" +
         "ble: opening GATT server\n" +
         "ble: adapter renamed=true\n" +
-        "ble: addService hid=true info=true\n" +
-        "ble: HID service added\n" +
+        "ble: addService 1812 requested=true\n" +
+        "ble: service 1812 added status=0\n" +
+        "ble: addService 180A requested=true\n" +
+        "ble: service 180A added status=0\n" +
+        "ble: services ready\n" +
         "ble: startAdvertising requested=true\n" +
         "ble: advertising started"
