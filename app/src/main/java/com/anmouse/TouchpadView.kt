@@ -4,14 +4,13 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PointF
-import android.graphics.RectF
-import android.graphics.Typeface
 import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.pow
 
@@ -21,9 +20,11 @@ import kotlin.math.pow
  * Gestures:
  *  - one finger drag: relative cursor movement with speed-based acceleration
  *  - one finger tap: left click
- *  - double tap: press and hold the left button (drag lock); move the finger to
- *    drag, a following tap releases the button
- *  - two finger drag: wheel scrolling
+ *  - double tap: the second tap presses and holds the left button while the
+ *    finger stays down; moving drags the object and lifting the finger releases
+ *    the button
+ *  - two finger drag: wheel scrolling (fingers move together)
+ *  - pinch in / out: Ctrl + wheel zoom (fingers move towards or apart)
  *  - two finger tap: right click
  *
  * When [interactive] is false the view is used as a live effects preview on the
@@ -51,10 +52,6 @@ class TouchpadView @JvmOverloads constructor(
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
-    }
-    private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textAlign = Paint.Align.CENTER
-        typeface = Typeface.DEFAULT_BOLD
     }
 
     private data class TrailPoint(val x: Float, val y: Float, val time: Long, val pointerId: Int)
@@ -85,8 +82,14 @@ class TouchpadView @JvmOverloads constructor(
     private var scrollStartY = 0f
     private var scrollLastY = 0f
     private var scrollAccumDp = 0f
+    private var scrollStartSpan = 0f
     private var multiMovePx = 0f
     private var multiTravelPx = 0f
+
+    private var zoomLastSpan = 0f
+    private var zoomAccumLog = 0f
+    private var zoomModifierHeld = false
+    private var zoomArmedAt = 0L
 
     private var accumDx = 0f
     private var accumDy = 0f
@@ -94,13 +97,12 @@ class TouchpadView @JvmOverloads constructor(
     private var pendingDy = 0
     private var flushScheduled = false
 
-    // Drag lock: double tap presses and holds the left button until the next tap.
-    private var dragHeld = false
+    // Double tap + hold: the second tap keeps LMB pressed while the finger is
+    // down; moving drags, lifting the finger releases the button.
+    private var dragging = false
     private var lastTapUpTime = 0L
     private var lastTapX = 0f
     private var lastTapY = 0f
-    private var suppressTapUntil = 0L
-    private var suppressThisTap = false
     private var lastConnected = true
 
     private val flushRunnable = Runnable { flushPending() }
@@ -128,7 +130,9 @@ class TouchpadView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                releaseZoomModifier()
                 flushPending()
+                releaseDrag(playHaptic = false)
                 resetGesture()
             }
         }
@@ -143,6 +147,8 @@ class TouchpadView @JvmOverloads constructor(
 
     private fun handleDown(event: MotionEvent, now: Long) {
         resetGesture()
+        releaseZoomModifier()
+        if (dragging) releaseDrag(playHaptic = false)
         val id = event.getPointerId(0)
         val x = event.x
         val y = event.y
@@ -160,36 +166,26 @@ class TouchpadView @JvmOverloads constructor(
         multiTravelPx = 0f
         scrollAccumDp = 0f
         maxPointers = 1
-        suppressThisTap = false
 
-        if (dragHeld) {
-            // A new touch while the left button is held: movement drags the
-            // cursor, a clean tap releases the hold.
-            mode = MODE_TAP
-        } else {
-            val isDoubleTap = lastTapUpTime > 0L &&
-                now - lastTapUpTime <= DOUBLE_TAP_TIMEOUT_MS &&
-                hypot(x - lastTapX, y - lastTapY) <= doubleTapSlop
-            if (isDoubleTap) {
-                lastTapUpTime = 0L
-                val held = if (interactive) HidController.holdButton(LEFT_BUTTON, true) else true
-                if (held) {
-                    dragHeld = true
-                    mode = MODE_DRAG_TAP
-                    haptics.dragLock()
-                } else {
-                    mode = MODE_TAP
-                }
+        val isDoubleTap = lastTapUpTime > 0L &&
+            now - lastTapUpTime <= DOUBLE_TAP_TIMEOUT_MS &&
+            hypot(x - lastTapX, y - lastTapY) <= doubleTapSlop
+        lastTapUpTime = 0L
+        if (isDoubleTap) {
+            // Second tap of a double tap: finish the first click if its hold
+            // timer is still pending, then press and hold LMB while the finger
+            // is down. Movement drags; lifting the finger releases the button.
+            if (interactive) HidController.cancelPendingClick()
+            val held = if (interactive) HidController.holdButton(LEFT_BUTTON, true) else true
+            if (held) {
+                dragging = true
+                mode = MODE_DRAG
+                haptics.dragStart()
             } else {
-                lastTapUpTime = 0L
-                if (now < suppressTapUntil) {
-                    // Second tap of a double tap that released the drag lock:
-                    // swallow it instead of producing a stray click.
-                    suppressThisTap = true
-                    suppressTapUntil = 0L
-                }
                 mode = MODE_TAP
             }
+        } else {
+            mode = MODE_TAP
         }
 
         addRipple(x, y, now)
@@ -205,10 +201,10 @@ class TouchpadView @JvmOverloads constructor(
         activePointers[id] = PointF(x, y)
         maxPointers = max(maxPointers, activePointers.size)
 
-        // A second finger ends an active drag lock and starts a normal
-        // two-finger gesture (scroll or right click).
-        if (dragHeld) {
-            releaseDragLock(now, suppressNextTap = false)
+        // A second finger ends an active double-tap drag (releasing LMB) and
+        // starts a normal two-finger gesture (scroll, pinch zoom or right click).
+        if (dragging) {
+            releaseDrag(playHaptic = true)
         }
 
         addRipple(x, y, now)
@@ -216,13 +212,17 @@ class TouchpadView @JvmOverloads constructor(
         haptics.touchDown()
 
         if (activePointers.size == 2) {
-            // Two fingers are down: this can only become scroll or a right click.
+            // Two fingers are down: this can only become scroll, zoom or a right click.
             mode = MODE_SCROLL_PENDING
             val centroid = centroidFromActive(2)
             scrollStartX = centroid.x
             scrollStartY = centroid.y
             scrollLastY = centroid.y
             scrollAccumDp = 0f
+            scrollStartSpan = spanFromActive()
+            zoomLastSpan = scrollStartSpan
+            zoomAccumLog = 0f
+            releaseZoomModifier()
             multiMovePx = 0f
             multiTravelPx = 0f
             twoFingerAnchor.clear()
@@ -239,21 +239,42 @@ class TouchpadView @JvmOverloads constructor(
             val centroid = centroidFromEvent(event, 2)
             val totalX = centroid.x - scrollStartX
             val totalY = centroid.y - scrollStartY
-            multiMovePx = max(multiMovePx, hypot(totalX, totalY))
+            val centroidMove = hypot(totalX, totalY)
+            multiMovePx = max(multiMovePx, centroidMove)
+            val span = spanFromEvent(event)
+            val spanChange = abs(span - scrollStartSpan)
 
-            if (mode == MODE_SCROLL_PENDING || mode == MODE_TAP || mode == MODE_MOVE) {
-                if (hypot(totalX, totalY) > tapSlop) {
-                    mode = MODE_SCROLL
-                    scrollAccumDp = totalY / density
+            when (mode) {
+                MODE_SCROLL_PENDING, MODE_TAP, MODE_MOVE -> {
+                    if (centroidMove > tapSlop || spanChange > tapSlop) {
+                        if (scrollStartSpan > 0f && spanChange >= centroidMove) {
+                            // Fingers move towards/apart from each other: pinch zoom.
+                            mode = MODE_ZOOM
+                            zoomLastSpan = span
+                            zoomAccumLog = 0f
+                            startZoomModifier(now)
+                        } else {
+                            // Fingers move together: wheel scrolling.
+                            mode = MODE_SCROLL
+                            scrollAccumDp = totalY / density
+                        }
+                    }
                 }
-            } else if (mode == MODE_SCROLL) {
-                scrollAccumDp += (centroid.y - scrollLastY) / density
+
+                MODE_SCROLL -> {
+                    scrollAccumDp += (centroid.y - scrollLastY) / density
+                    emitScrollNotches()
+                }
+
+                MODE_ZOOM -> {
+                    if (zoomLastSpan > 0f && span > 0f) {
+                        zoomAccumLog += ln(span / zoomLastSpan)
+                    }
+                    zoomLastSpan = span
+                    emitZoomNotches(now)
+                }
             }
             scrollLastY = centroid.y
-
-            if (mode == MODE_SCROLL) {
-                emitScrollNotches()
-            }
 
             for ((id, old) in activePointers) {
                 val index = event.findPointerIndex(id)
@@ -281,7 +302,7 @@ class TouchpadView @JvmOverloads constructor(
             val y = event.getY(index)
 
             if (id == primaryId) {
-                if (mode == MODE_TAP || mode == MODE_DRAG_TAP) {
+                if (mode == MODE_TAP || mode == MODE_DRAG) {
                     totalMovePx += hypot(x - old.x, y - old.y)
                     if (totalMovePx > tapSlop) {
                         mode = MODE_MOVE
@@ -320,6 +341,11 @@ class TouchpadView @JvmOverloads constructor(
         val id = event.getPointerId(index)
         activePointers.remove(id)
 
+        if (activePointers.size < 2 && mode == MODE_ZOOM) {
+            // Pinch ended (or only one finger remains): always release Ctrl.
+            releaseZoomModifier()
+        }
+
         // If a third finger was lifted while scrolling, re-anchor the centroid so
         // the remaining pair continues smoothly without a jump.
         if (activePointers.size >= 2 && (mode == MODE_SCROLL || mode == MODE_SCROLL_PENDING)) {
@@ -333,6 +359,11 @@ class TouchpadView @JvmOverloads constructor(
                 twoFingerAnchor[pointerId] = PointF(point.x, point.y)
             }
             multiTravelPx = 0f
+        } else if (activePointers.size >= 2 && mode == MODE_ZOOM) {
+            // A third finger was lifted during a pinch: re-anchor the span of the
+            // remaining pair without emitting a jump notch.
+            zoomLastSpan = spanFromActive()
+            zoomAccumLog = 0f
         }
     }
 
@@ -341,26 +372,14 @@ class TouchpadView @JvmOverloads constructor(
         val y = event.y
         val elapsed = now - downTime
 
-        if (mode == MODE_DRAG_TAP && maxPointers == 1) {
-            // Second tap of a double tap: the left button stays held after the
-            // finger lifts (drag lock), so the next touch can drag.
-        } else if (mode == MODE_TAP && maxPointers == 1) {
+        if (mode == MODE_TAP && maxPointers == 1) {
             totalMovePx += hypot(x - lastX, y - lastY)
             val displacement = hypot(x - downX, y - downY)
             if (elapsed <= TAP_TIMEOUT_MS && totalMovePx <= tapSlop && displacement <= tapSlop) {
-                if (dragHeld) {
-                    // Tap while held: release the drag lock. The next tap within
-                    // the double-tap window is swallowed so a double tap to
-                    // release does not turn into a stray click.
-                    releaseDragLock(now, suppressNextTap = true)
-                } else if (suppressThisTap) {
-                    suppressThisTap = false
-                } else {
-                    triggerClick(LEFT_BUTTON)
-                    lastTapUpTime = now
-                    lastTapX = x
-                    lastTapY = y
-                }
+                triggerClick(LEFT_BUTTON)
+                lastTapUpTime = now
+                lastTapX = x
+                lastTapY = y
             }
         } else if (mode == MODE_SCROLL_PENDING && maxPointers == 2) {
             if (elapsed <= TWO_FINGER_TAP_TIMEOUT_MS && multiMovePx <= tapSlop &&
@@ -370,7 +389,9 @@ class TouchpadView @JvmOverloads constructor(
             }
         }
 
+        releaseZoomModifier()
         flushPending()
+        if (dragging) releaseDrag(playHaptic = true)
         resetGesture()
     }
 
@@ -382,35 +403,77 @@ class TouchpadView @JvmOverloads constructor(
         if (button == LEFT_BUTTON) haptics.leftClick() else haptics.rightClick()
     }
 
-    private fun releaseDragLock(now: Long, suppressNextTap: Boolean) {
-        if (!dragHeld) return
-        dragHeld = false
+    /** Releases LMB held by a double-tap drag. */
+    private fun releaseDrag(playHaptic: Boolean) {
+        if (!dragging) return
+        dragging = false
         if (interactive) {
             flushPending()
             HidController.holdButton(LEFT_BUTTON, false)
         }
-        if (suppressNextTap) {
-            suppressTapUntil = now + DOUBLE_TAP_TIMEOUT_MS
-        }
-        haptics.dragRelease()
+        if (playHaptic) haptics.dragRelease()
         invalidate()
     }
 
-    /** Releases a held left button and clears drag-lock state (pause, destroy, connection loss). */
+    private fun startZoomModifier(now: Long) {
+        // Small settle delay: Ctrl goes down before the first wheel notch, so
+        // the host's keyboard and mouse stacks cannot reorder the two reports.
+        zoomArmedAt = now + ZOOM_MODIFIER_SETTLE_MS
+        zoomModifierHeld = if (interactive) HidController.setZoomModifier(true) else false
+    }
+
+    private fun releaseZoomModifier() {
+        if (zoomModifierHeld) {
+            zoomModifierHeld = false
+            if (interactive) HidController.setZoomModifier(false)
+        }
+        zoomAccumLog = 0f
+    }
+
+    private fun emitZoomNotches(now: Long) {
+        if (!interactive || !zoomModifierHeld || now < zoomArmedAt) return
+        var emitted = false
+        var guard = 0
+        // Positive log-delta = fingers spread apart = zoom in (+wheel up).
+        while (abs(zoomAccumLog) >= ZOOM_STEP_LOG && guard < 4) {
+            val direction = if (zoomAccumLog > 0f) 1 else -1
+            zoomAccumLog -= direction * ZOOM_STEP_LOG
+            HidController.zoomBy(direction)
+            emitted = true
+            guard += 1
+        }
+        if (emitted) {
+            haptics.scrollTick()
+        }
+    }
+
+    /**
+     * Releases any held mouse button / Ctrl modifier and clears gesture state.
+     * Called on pause, destroy and connection loss so nothing stays stuck on the PC.
+     */
     fun clearDragState() {
-        if (!dragHeld) return
-        dragHeld = false
-        lastTapUpTime = 0L
-        suppressTapUntil = 0L
-        suppressThisTap = false
-        if (interactive) {
-            flushPending()
-            HidController.holdButton(LEFT_BUTTON, false)
+        val hadDrag = dragging
+        val hadZoom = zoomModifierHeld
+        if (dragging) {
+            dragging = false
+            if (interactive) {
+                flushPending()
+                HidController.holdButton(LEFT_BUTTON, false)
+            }
         }
-        invalidate()
+        zoomModifierHeld = false
+        if (hadZoom && interactive) {
+            HidController.setZoomModifier(false)
+        }
+        zoomAccumLog = 0f
+        lastTapUpTime = 0L
+        resetGesture()
+        if (hadDrag || hadZoom) {
+            invalidate()
+        }
     }
 
-    /** Called from the screen so a lost connection never leaves the drag lock active. */
+    /** Called from the screen so a lost connection never leaves buttons or Ctrl held. */
     fun setConnected(connected: Boolean) {
         if (!connected && lastConnected) {
             clearDragState()
@@ -493,6 +556,9 @@ class TouchpadView @JvmOverloads constructor(
         multiMovePx = 0f
         multiTravelPx = 0f
         scrollAccumDp = 0f
+        scrollStartSpan = 0f
+        zoomLastSpan = 0f
+        zoomAccumLog = 0f
         accumDx = 0f
         accumDy = 0f
         smoothedSpeed = 0f
@@ -526,6 +592,40 @@ class TouchpadView @JvmOverloads constructor(
         return if (count == 0) PointF(0f, 0f) else PointF(sx / count, sy / count)
     }
 
+    /** Distance between the first two active fingers (pinch span). */
+    private fun spanFromActive(): Float {
+        var first: PointF? = null
+        for (point in activePointers.values) {
+            val anchor = first
+            if (anchor == null) {
+                first = point
+            } else {
+                return hypot(point.x - anchor.x, point.y - anchor.y)
+            }
+        }
+        return 0f
+    }
+
+    private fun spanFromEvent(event: MotionEvent): Float {
+        var firstX = 0f
+        var firstY = 0f
+        var haveFirst = false
+        for (id in activePointers.keys) {
+            val index = event.findPointerIndex(id)
+            if (index < 0) continue
+            val x = event.getX(index)
+            val y = event.getY(index)
+            if (!haveFirst) {
+                firstX = x
+                firstY = y
+                haveFirst = true
+            } else {
+                return hypot(x - firstX, y - firstY)
+            }
+        }
+        return 0f
+    }
+
     private fun addTrailPoint(x: Float, y: Float, pointerId: Int, now: Long) {
         if (!settings.trailEnabled) return
         trailPoints.add(TrailPoint(x, y, now, pointerId))
@@ -555,38 +655,9 @@ class TouchpadView @JvmOverloads constructor(
         if (settings.rippleEnabled) {
             drawRipples(canvas, now, effectColor)
         }
-        if (dragHeld) {
-            drawDragBadge(canvas, effectColor)
-        }
         if (needsAnimation(now)) {
             postInvalidateOnAnimation()
         }
-    }
-
-    private fun drawDragBadge(canvas: Canvas, effectColor: Int) {
-        val text = "ЛКМ зажата · тап — отпустить"
-        badgeTextPaint.textSize = dp(12.5f)
-        badgeTextPaint.color = withAlpha(effectColor, 0.96f)
-        val textWidth = badgeTextPaint.measureText(text)
-        val metrics = badgeTextPaint.fontMetrics
-        val textHeight = metrics.descent - metrics.ascent
-        val padH = dp(14f)
-        val padV = dp(8f)
-        val badgeWidth = textWidth + padH * 2f
-        val badgeHeight = textHeight + padV * 2f
-        val left = (width - badgeWidth) / 2f
-        val top = dp(26f)
-        val rect = RectF(left, top, left + badgeWidth, top + badgeHeight)
-        val radius = badgeHeight / 2f
-
-        fillPaint.color = 0xCC101820.toInt()
-        canvas.drawRoundRect(rect, radius, radius, fillPaint)
-        strokePaint.color = withAlpha(effectColor, 0.55f)
-        strokePaint.strokeWidth = dp(1.2f)
-        canvas.drawRoundRect(rect, radius, radius, strokePaint)
-
-        val baseline = top + padV - metrics.ascent
-        canvas.drawText(text, width / 2f, baseline, badgeTextPaint)
     }
 
     private fun drawTrail(canvas: Canvas, now: Long, effectColor: Int) {
@@ -700,11 +771,16 @@ class TouchpadView @JvmOverloads constructor(
         private const val MODE_MOVE = 2
         private const val MODE_SCROLL_PENDING = 3
         private const val MODE_SCROLL = 4
-        private const val MODE_DRAG_TAP = 5
+        private const val MODE_DRAG = 5
+        private const val MODE_ZOOM = 6
 
         private const val TAP_TIMEOUT_MS = 300L
         private const val TWO_FINGER_TAP_TIMEOUT_MS = 380L
         private const val DOUBLE_TAP_TIMEOUT_MS = 320L
+
+        /** ln(1.10): one Ctrl+wheel zoom notch per ~10% pinch span change. */
+        private const val ZOOM_STEP_LOG = 0.0953102f
+        private const val ZOOM_MODIFIER_SETTLE_MS = 35L
         private const val RIPPLE_DURATION_MS = 580L
         private const val SCROLL_NOTCH_DP = 20f
 

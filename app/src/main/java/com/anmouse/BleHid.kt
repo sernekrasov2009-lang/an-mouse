@@ -95,10 +95,13 @@ internal object BleHid {
 
     // HID Information: bcdHID 1.11, country 0, flags 0x03 (RemoteWake + NormallyConnectable).
     private val HID_INFO_VALUE = byteArrayOf(0x11, 0x01, 0x00, 0x03)
-    // Report Map: 3-button mouse with wheel.
-    private val REPORT_MAP_VALUE: ByteArray = MouseReport.DESCRIPTOR_3_BUTTON.copyOf()
-    // Report Reference: report ID 0, report type 1 (input).
-    private val REPORT_REFERENCE_VALUE = byteArrayOf(0x00, 0x01)
+    // Report Map: composite 3-button mouse (ID 1) + keyboard modifier collection (ID 2).
+    private val REPORT_MAP_VALUE: ByteArray = MouseReport.DESCRIPTOR_COMBO_3_BUTTON.copyOf()
+    // Report Reference: report ID + report type 1 (input).
+    private val MOUSE_REPORT_REFERENCE_VALUE =
+        byteArrayOf(MouseReport.REPORT_ID_MOUSE.toByte(), 0x01)
+    private val KEYBOARD_REPORT_REFERENCE_VALUE =
+        byteArrayOf(MouseReport.REPORT_ID_KEYBOARD.toByte(), 0x01)
     // PnP ID: vendor ID source (USB), vendor 0x0912, product 0x0100, version 0x0001.
     private val PNP_ID_VALUE = byteArrayOf(0x02, 0x09, 0x12, 0x01, 0x00, 0x00, 0x01)
 
@@ -125,8 +128,10 @@ internal object BleHid {
     private var devInfoService: BluetoothGattService? = null
     private var batteryService: BluetoothGattService? = null
     private var reportChar: BluetoothGattCharacteristic? = null
+    private var keyReportChar: BluetoothGattCharacteristic? = null
     private var protocolChar: BluetoothGattCharacteristic? = null
     private var reportCccd: BluetoothGattDescriptor? = null
+    private var keyCccd: BluetoothGattDescriptor? = null
     private var batteryCccd: BluetoothGattDescriptor? = null
 
     private var wanted = false
@@ -144,11 +149,16 @@ internal object BleHid {
     private var connectedDevice: BluetoothDevice? = null
     private var protocolMode: Byte = PROTOCOL_REPORT
     private var reportNotifyEnabled = false
+    private var keyNotifyEnabled = false
     private var reportCccdValue: ByteArray = byteArrayOf(0x00, 0x00)
+    private var keyCccdValue: ByteArray = byteArrayOf(0x00, 0x00)
     private var batteryCccdValue: ByteArray = byteArrayOf(0x00, 0x00)
     private var pressedButtons = 0
     private var clickGeneration = 0
     private var currentReport: ByteArray = ByteArray(4)
+    private var currentKeyReport: ByteArray = ByteArray(8)
+    private var ctrlHeld = false
+    private var zoomSkipLogged = false
 
     private var serviceWatchdog: Runnable? = null
     private var advRetryRunnable: Runnable? = null
@@ -351,13 +361,9 @@ internal object BleHid {
         teardownServer()
         restoreAdapterName()
         connectedDevice = null
-        pressedButtons = 0
         clickGeneration += 1
         protocolMode = PROTOCOL_REPORT
-        reportNotifyEnabled = false
-        reportCccdValue = byteArrayOf(0x00, 0x00)
-        batteryCccdValue = byteArrayOf(0x00, 0x00)
-        currentReport = ByteArray(4)
+        resetReports()
         advAttempt = 0
         lastError = ""
         state = state.copy(
@@ -371,6 +377,24 @@ internal object BleHid {
             error = null,
             waitingForHost = false
         )
+    }
+
+    /** Clears every transient input-report state (mouse buttons, Ctrl modifier, CCCDs). */
+    private fun resetReports() {
+        reportNotifyEnabled = false
+        keyNotifyEnabled = false
+        reportCccdValue = byteArrayOf(0x00, 0x00)
+        keyCccdValue = byteArrayOf(0x00, 0x00)
+        batteryCccdValue = byteArrayOf(0x00, 0x00)
+        pressedButtons = 0
+        ctrlHeld = false
+        currentReport = ByteArray(4)
+        currentKeyReport = ByteArray(8)
+        reportChar?.value = currentReport.copyOf()
+        keyReportChar?.value = currentKeyReport.copyOf()
+        reportCccd?.value = byteArrayOf(0x00, 0x00)
+        keyCccd?.value = byteArrayOf(0x00, 0x00)
+        batteryCccd?.value = byteArrayOf(0x00, 0x00)
     }
 
     /** Called by the UI once permissions are granted and Bluetooth is enabled. */
@@ -509,7 +533,7 @@ internal object BleHid {
         val reportRef = BluetoothGattDescriptor(
             REPORT_REFERENCE_UUID,
             BluetoothGattDescriptor.PERMISSION_READ_ENCRYPTED or BluetoothGattDescriptor.PERMISSION_WRITE_ENCRYPTED
-        ).apply { value = REPORT_REFERENCE_VALUE }
+        ).apply { value = MOUSE_REPORT_REFERENCE_VALUE }
 
         val reportCccdDesc = BluetoothGattDescriptor(
             CCCD_UUID,
@@ -519,11 +543,33 @@ internal object BleHid {
         report.addDescriptor(reportRef)
         report.addDescriptor(reportCccdDesc)
 
+        // Second Report characteristic (Report ID 2): keyboard modifiers only,
+        // used to hold Left Ctrl during pinch-to-zoom.
+        val keyReport = BluetoothGattCharacteristic(
+            REPORT_UUID,
+            BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            encryptedRead
+        ).apply { value = currentKeyReport.copyOf() }
+
+        val keyReportRef = BluetoothGattDescriptor(
+            REPORT_REFERENCE_UUID,
+            BluetoothGattDescriptor.PERMISSION_READ_ENCRYPTED or BluetoothGattDescriptor.PERMISSION_WRITE_ENCRYPTED
+        ).apply { value = KEYBOARD_REPORT_REFERENCE_VALUE }
+
+        val keyCccdDesc = BluetoothGattDescriptor(
+            CCCD_UUID,
+            BluetoothGattDescriptor.PERMISSION_READ_ENCRYPTED or BluetoothGattDescriptor.PERMISSION_WRITE_ENCRYPTED
+        ).apply { value = byteArrayOf(0x00, 0x00) }
+
+        keyReport.addDescriptor(keyReportRef)
+        keyReport.addDescriptor(keyCccdDesc)
+
         val hidOk = hid.addCharacteristic(hidInfo) &&
             hid.addCharacteristic(reportMap) &&
             hid.addCharacteristic(controlPoint) &&
             hid.addCharacteristic(proto) &&
-            hid.addCharacteristic(report)
+            hid.addCharacteristic(report) &&
+            hid.addCharacteristic(keyReport)
 
         val info = BluetoothGattService(DEVICE_INFO_SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
         val manufacturer = BluetoothGattCharacteristic(
@@ -572,6 +618,8 @@ internal object BleHid {
         protocolChar = proto
         reportChar = report
         reportCccd = reportCccdDesc
+        keyReportChar = keyReport
+        keyCccd = keyCccdDesc
         batteryCccd = if (batteryOk) batteryCccdDesc else null
         return true
     }
@@ -801,15 +849,9 @@ internal object BleHid {
         advertising = false
         connectedDevice = device
         protocolMode = PROTOCOL_REPORT
-        reportNotifyEnabled = false
-        reportCccdValue = byteArrayOf(0x00, 0x00)
-        batteryCccdValue = byteArrayOf(0x00, 0x00)
-        pressedButtons = 0
         clickGeneration += 1
-        currentReport = ByteArray(4)
-        reportChar?.value = currentReport.copyOf()
-        reportCccd?.value = byteArrayOf(0x00, 0x00)
-        batteryCccd?.value = byteArrayOf(0x00, 0x00)
+        resetReports()
+        zoomSkipLogged = false
         protocolChar?.value = byteArrayOf(PROTOCOL_REPORT)
         diagAdd("ble: host connected (bond=${bondStateName(safeBondState(device))})")
         state = state.copy(
@@ -828,16 +870,9 @@ internal object BleHid {
         val current = connectedDevice ?: return
         if (device != null && current.address != device.address) return
         connectedDevice = null
-        pressedButtons = 0
         clickGeneration += 1
         protocolMode = PROTOCOL_REPORT
-        reportNotifyEnabled = false
-        reportCccdValue = byteArrayOf(0x00, 0x00)
-        batteryCccdValue = byteArrayOf(0x00, 0x00)
-        currentReport = ByteArray(4)
-        reportChar?.value = currentReport.copyOf()
-        reportCccd?.value = byteArrayOf(0x00, 0x00)
-        batteryCccd?.value = byteArrayOf(0x00, 0x00)
+        resetReports()
         diagAdd("ble: host disconnected")
         state = state.copy(
             connectionState = BluetoothGatt.STATE_DISCONNECTED,
@@ -885,7 +920,7 @@ internal object BleHid {
             HID_INFO_UUID -> HID_INFO_VALUE
             REPORT_MAP_UUID -> REPORT_MAP_VALUE
             PROTOCOL_MODE_UUID -> byteArrayOf(protocolMode)
-            REPORT_UUID -> currentReport
+            REPORT_UUID -> if (isKeyboardReportChar(characteristic)) currentKeyReport else currentReport
             CONTROL_POINT_UUID -> ByteArray(1)
             MANUFACTURER_NAME_UUID -> MANUFACTURER_NAME.toByteArray(Charsets.UTF_8)
             MODEL_NUMBER_UUID -> MODEL_NUMBER.toByteArray(Charsets.UTF_8)
@@ -902,7 +937,14 @@ internal object BleHid {
         descriptor: BluetoothGattDescriptor
     ) {
         val value = when {
-            descriptor.uuid == REPORT_REFERENCE_UUID -> REPORT_REFERENCE_VALUE
+            descriptor.uuid == REPORT_REFERENCE_UUID ->
+                if (isKeyboardReportChar(descriptor.characteristic)) {
+                    KEYBOARD_REPORT_REFERENCE_VALUE
+                } else {
+                    MOUSE_REPORT_REFERENCE_VALUE
+                }
+
+            descriptor.uuid == CCCD_UUID && isKeyboardReportCccd(descriptor) -> keyCccdValue
             descriptor.uuid == CCCD_UUID && isReportCccd(descriptor) -> reportCccdValue
             descriptor.uuid == CCCD_UUID && isBatteryCccd(descriptor) -> batteryCccdValue
             else -> descriptor.value ?: ByteArray(0)
@@ -926,8 +968,20 @@ internal object BleHid {
         sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, payload)
     }
 
+    private fun isKeyboardReportChar(characteristic: BluetoothGattCharacteristic?): Boolean {
+        if (characteristic == null) return false
+        if (characteristic === keyReportChar) return true
+        val ref = characteristic.getDescriptor(REPORT_REFERENCE_UUID)?.value
+        return ref != null && ref.isNotEmpty() &&
+            ref[0].toInt() == MouseReport.REPORT_ID_KEYBOARD
+    }
+
+    private fun isKeyboardReportCccd(descriptor: BluetoothGattDescriptor): Boolean =
+        descriptor === keyCccd || isKeyboardReportChar(descriptor.characteristic)
+
     private fun isReportCccd(descriptor: BluetoothGattDescriptor): Boolean =
-        descriptor === reportCccd || descriptor.characteristic?.uuid == REPORT_UUID
+        (descriptor === reportCccd || descriptor.characteristic?.uuid == REPORT_UUID) &&
+            !isKeyboardReportChar(descriptor.characteristic)
 
     private fun isBatteryCccd(descriptor: BluetoothGattDescriptor): Boolean =
         descriptor === batteryCccd || descriptor.characteristic?.uuid == BATTERY_LEVEL_UUID
@@ -981,6 +1035,13 @@ internal object BleHid {
             val enabled = value.size >= 2 && (value[0].toInt() and 0x01) != 0
             val stored = if (enabled) byteArrayOf(0x01, 0x00) else byteArrayOf(0x00, 0x00)
             when {
+                isKeyboardReportCccd(descriptor) -> {
+                    keyNotifyEnabled = enabled
+                    keyCccdValue = stored
+                    keyCccd?.value = stored
+                    diagAdd("ble: keyboard report notifications ${if (enabled) "enabled" else "disabled"}")
+                }
+
                 isReportCccd(descriptor) -> {
                     reportNotifyEnabled = enabled
                     reportCccdValue = stored
@@ -1096,15 +1157,14 @@ internal object BleHid {
         devInfoService = null
         batteryService = null
         reportChar = null
+        keyReportChar = null
         protocolChar = null
         reportCccd = null
+        keyCccd = null
         batteryCccd = null
         connectedDevice = null
-        reportNotifyEnabled = false
-        reportCccdValue = byteArrayOf(0x00, 0x00)
-        batteryCccdValue = byteArrayOf(0x00, 0x00)
         protocolMode = PROTOCOL_REPORT
-        pressedButtons = 0
+        resetReports()
         clickGeneration += 1
     }
 
@@ -1306,6 +1366,49 @@ internal object BleHid {
             sendMouse(0, 0, 0, 0)
             pressedButtons = 0
         }
+        if (ctrlHeld) {
+            ctrlHeld = false
+            sendKeyboard(0)
+        }
+    }
+
+    /**
+     * Holds or releases Left Ctrl in the keyboard report while pinch-to-zoom is
+     * active. Returns true when the modifier is held as requested; false means
+     * the host has not enabled keyboard report notifications (zoom unavailable).
+     */
+    fun setZoomModifier(hold: Boolean): Boolean {
+        if (!state.isConnected) return false
+        if (hold) {
+            if (ctrlHeld) return true
+            if (!keyNotifyEnabled) {
+                if (!zoomSkipLogged) {
+                    zoomSkipLogged = true
+                    diagAdd("ble: zoom unavailable (keyboard report notifications off)")
+                }
+                return false
+            }
+            if (!sendKeyboard(MouseReport.MODIFIER_LEFT_CTRL)) return false
+            ctrlHeld = true
+            return true
+        }
+        if (!ctrlHeld) return true
+        ctrlHeld = false
+        sendKeyboard(0)
+        return true
+    }
+
+    /** Pinch zoom: wheel notches sent while Left Ctrl is held (Ctrl + wheel). */
+    fun zoomBy(notches: Int) {
+        if (!state.isConnected || !ctrlHeld || notches == 0) return
+        var remaining = notches
+        var guard = 0
+        while (remaining != 0 && guard < 32) {
+            val step = remaining.coerceIn(-127, 127)
+            if (!sendMouse(pressedButtons, 0, 0, step)) break
+            remaining -= step
+            guard += 1
+        }
     }
 
     /** Moves the pointer by relative counts, splitting values that exceed the HID range. */
@@ -1367,6 +1470,19 @@ internal object BleHid {
         reportChar?.value = report.copyOf()
         if (!reportNotifyEnabled) return false
         return notifyChar(reportChar, report)
+    }
+
+    /**
+     * Sends an 8-byte keyboard report carrying only modifier bits (no key
+     * codes). Used to hold Left Ctrl around pinch-to-zoom wheel reports.
+     */
+    private fun sendKeyboard(modifierMask: Int): Boolean {
+        if (!state.isConnected) return false
+        val report = ByteArray(8)
+        report[0] = (modifierMask and 0xFF).toByte()
+        currentKeyReport = report
+        keyReportChar?.value = report.copyOf()
+        return notifyChar(keyReportChar, report)
     }
 
     // ---------------------------------------------------------------------
